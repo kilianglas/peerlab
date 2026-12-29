@@ -15,7 +15,7 @@
 <text x='36' y='146' fill='#59636e'>offline or come back</text></g>
 <g>
 <rect x='192' y='88' width='152' height='72' rx='8' fill='#eef2f7' stroke='#8a8f98' stroke-width='1.25'/>
-<text x='204' y='112' font-size='13' font-weight='600' fill='#1f2328'>2 Protocol round</text>
+<text x='204' y='112' font-size='13' font-weight='600' fill='#1f2328'>2 Protocol step</text>
 <text x='204' y='130' fill='#59636e'>each online node</text>
 <text x='204' y='146' fill='#59636e'>runs its step</text></g>
 <g>
