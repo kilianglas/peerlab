@@ -497,3 +497,7 @@ A run returns one `Measurement` per measurement period, here 10. These are the f
 60 s: reached 91.4%, 67.0% duplicates, 308 bytes/s per node
 120 s: reached 95.1%, 66.8% duplicates, 306 bytes/s per node
 ```
+
+## License
+
+[MIT](LICENSE)
