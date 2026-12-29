@@ -6,9 +6,10 @@
 use crate::{mix, Cause, Network, Node, NodeId, Protocol, Run};
 use rayon::prelude::*;
 use rayon::{current_thread_index, ThreadPool, ThreadPoolBuilder};
+use std::collections::BTreeMap;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
-use std::sync::{Mutex, RwLock, RwLockWriteGuard};
+use std::sync::{Mutex, OnceLock, RwLock, RwLockWriteGuard};
 use std::task::{Context, Poll, Waker};
 
 /// Nodes are split into this many groups. Threads take one group at a time.
@@ -72,22 +73,32 @@ pub(crate) struct Engine<M> {
     ports: Vec<RwLock<Port<M>>>,
     /// The events of this round and of the next one, for each thread that sent them.
     outboxes: [Vec<Outbox<M>>; 2],
-    /// `None` if the run uses one thread.
-    pool: Option<ThreadPool>,
+    threads: usize,
+    /// Starts with the first round that needs it.
+    pool: OnceLock<ThreadPool>,
 }
 impl<M> Engine<M> {
     pub fn new(nodes: usize, threads: usize) -> Self {
         let groups = nodes.div_ceil(group_size(nodes));
+        let threads = threads.min(groups).max(1);
         let outboxes = || {
             (0..threads).map(|_| (0..groups).map(|_| RwLock::default()).collect()).collect()
         };
         let port = || RwLock::new(Port { sent: vec![], answer: None, counter: 0, round: 0 });
-        let pool = || ThreadPoolBuilder::new().num_threads(threads).build().expect("can't start the threads");
         Engine {
             ports: (0..groups).map(|_| port()).collect(),
             outboxes: [outboxes(), outboxes()],
-            pool: (threads > 1).then(pool),
+            threads,
+            pool: OnceLock::new(),
         }
+    }
+    /// The threads for a round with this many events, or `None` to run it on the current thread.
+    fn pool(&self, events: usize) -> Option<&ThreadPool> {
+        let start = || {
+            let pool = ThreadPoolBuilder::new().num_threads(self.threads).build();
+            pool.expect("the threads can't start")
+        };
+        (self.threads > 1 && events >= FEW_EVENTS).then(|| self.pool.get_or_init(start))
     }
     pub fn groups(&self) -> usize {
         self.ports.len()
@@ -108,16 +119,17 @@ impl<P: Protocol> Node<'_, P> {
     fn port(&self) -> RwLockWriteGuard<'_, Port<P::Message>> {
         own(&self.net.engine.ports[self.group()])
     }
-    /// A place in a fixed order for something this node does. The order of the nodes is random and
-    /// new in every round, so no node is favored.
-    pub(crate) fn next_order(&self) -> (u64, u64) {
+    /// A place in the order of what arrives at `to`. The order of the senders is random, and another
+    /// one for every receiver and round, so no node is favored.
+    fn next_order(&self, to: NodeId) -> (u64, u64) {
         let mut port = self.port();
         port.counter += 1;
-        (mix(mix(self.net.order_seed ^ port.round) ^ self.id as u64), port.counter)
+        let receiver = mix(mix(self.net.order_seed ^ port.round) ^ to as u64);
+        (mix(receiver ^ self.id as u64), port.counter)
     }
     /// Returns the number of the request.
     pub(crate) fn deliver(&self, to: NodeId, message: P::Message, wait: bool) -> u64 {
-        let order = self.next_order();
+        let order = self.next_order(to);
         let from = Sender { node: self.id, task: self.task, request: wait.then_some(order.1) };
         let what = What::Request { from, message, cause: self.cause, nested: self.nested + 1 };
         self.port().sent.push(Event { to, order, what });
@@ -134,14 +146,13 @@ impl<P: Protocol> Node<'_, P> {
     /// Waits for the answers to these requests. The answer to `None` is `None`.
     pub(crate) async fn answers(&self, sent: Vec<Option<u64>>) -> Vec<Option<P::Message>> {
         let mut answers: Vec<_> = sent.iter().map(|_| None).collect();
-        let mut missing = sent.iter().flatten().count();
+        let numbers = sent.iter().enumerate();
+        let mut waiting: BTreeMap<_, _> = numbers.filter_map(|(i, sent)| Some(((*sent)?, i))).collect();
         poll_fn(|_| {
-            if let Some((request, answer)) = self.port().answer.take_if(|a| sent.contains(&Some(a.0))) {
-                let i = sent.iter().position(|&r| r == Some(request)).expect("checked above");
-                answers[i] = answer;
-                missing -= 1;
+            if let Some((request, answer)) = self.port().answer.take_if(|a| waiting.contains_key(&a.0)) {
+                answers[waiting.remove(&request).expect("checked above")] = answer;
             }
-            if missing == 0 { Poll::Ready(()) } else { Poll::Pending }
+            if waiting.is_empty() { Poll::Ready(()) } else { Poll::Pending }
         })
         .await;
         answers
@@ -151,7 +162,7 @@ impl<P: Protocol> Node<'_, P> {
         if let Some(message) = &message {
             self.count(message);
         }
-        let order = self.next_order();
+        let order = self.next_order(to.node);
         let what = What::Answer { task: to.task, request, message };
         self.port().sent.push(Event { to: to.node, order, what });
     }
@@ -199,13 +210,13 @@ pub(crate) fn run_tasks<'a, P, F, S>(
     }
     let mut round = 0;
     while events > 0 {
-        events = match &net.engine.pool {
-            Some(pool) if events >= FEW_EVENTS => pool.install(|| {
+        events = match net.engine.pool(events) {
+            Some(pool) => pool.install(|| {
                 let groups = (0..net.engine.groups()).into_par_iter();
                 let thread = || current_thread_index().expect("the pool runs this");
                 groups.map_init(Vec::new, |buffer, group| phase.run_group(group, round, buffer, thread())).sum()
             }),
-            _ => {
+            None => {
                 let mut buffer = vec![];
                 (0..net.engine.groups()).map(|group| phase.run_group(group, round, &mut buffer, 0)).sum()
             }
@@ -262,9 +273,11 @@ where
                     task
                 }
             };
+            // A task can finish without waiting for all answers. A late answer then finds no task or
+            // a new one, which ignores it, because the request has another number.
             let slot = &mut tasks.tasks[i];
-            let Some(task) = slot.as_mut().as_pin_mut() else { continue };
-            if task.poll(&mut Context::from_waker(Waker::noop())).is_ready() {
+            let context = &mut Context::from_waker(Waker::noop());
+            if slot.as_mut().as_pin_mut().is_some_and(|task| task.poll(context).is_ready()) {
                 slot.set(None);
                 tasks.free.push(i);
             }

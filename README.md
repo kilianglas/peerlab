@@ -36,7 +36,7 @@ The functions of the traits reach the network through one of these types:
 The functions of a protocol get `node` instead of `self`. Its calls are all that a node can see and do:
 
 - `node.id`: the number of this node, which other nodes use as its address. A protocol should use it only for that. If it broke ties by the lowest number, for example, honest nodes would always win, because they have the lowest numbers.
-- `node.state()`: the node’s own state, to read and change. It can’t be held while the node waits for an answer, because the state may change. The compiler checks this.
+- `node.state()`: the node’s own state, to read and change. It can’t be held while the node waits for an answer, because the state may change. The compiler checks this. It can’t be used twice at the same time either, as in `node.state().a = node.state().b`, which ends the run with an error. The same is true for `node.rng()` and `node.metrics()`.
 - `node.request(to, msg).await`: sends a message to another node and waits for the answer, which arrives in the same step. The node can receive messages meanwhile. A node can also send its own requests in `receive` before it answers.
 - `node.request_all(messages).await`: sends several messages at the same time, given as `(to, msg)`, and waits for all answers. They have the same order as the messages.
 - `node.send(to, msg)`: sends a message without waiting for an answer.
@@ -65,14 +65,15 @@ Only applications can also act:
 
 In a step, all online nodes act at the same time. A step consists of rounds, and a message arrives in the round after the one in which it was sent. The step ends when all nodes have finished and no message is left. A lookup over 5 hops takes 11 rounds, but it still finishes within one step.
 
-When several messages reach a node in the same round, it handles them one after another. The order of the senders is random and new in every round, so no node is favored.
+When several messages reach a node in the same round, it handles them one after another. The order of the senders is random and different for every receiver and round, so no node is favored.
 
 **Threads:** nodes in the same round can’t affect each other, so `threads` in the config can split them over several CPU cores. The result is the same for every number of threads. More threads only help in large networks: with 100,000 nodes, 8 threads were about 5 times as fast as one on a 14-core laptop, but with 1,000 nodes only about 2 times. `cargo run --release --example speed` measures this.
 
-**Two rules for protocols:**
+**Three rules for protocols and attacks:**
 
 - Don’t loop over a `HashMap` or `HashSet` to send messages or draw random numbers. Rust gives them another order in every run. `BTreeMap` and `BTreeSet` always have the same order.
 - Read the state again after an `.await`, because `receive` may have changed it.
+- Don’t start threads or use rayon inside the functions. Peerlab already splits the nodes over the threads, and what several threads do with one node has no fixed order.
 
 ## `Protocol` trait
 
@@ -93,7 +94,7 @@ trait Protocol: Sized {
 }
 ```
 
-The `protocol` function of the experiment creates the state of each node, and its `public` function creates the public data. Both get the config. After that, Peerlab calls the functions of the trait:
+The `protocol` function of the experiment creates the state of each node, and its `public` function creates the public data. Both get the config. All types must be `Send` and `Sync`, because any thread can run a node. After that, Peerlab calls the functions of the trait:
 
 - `describe`: returns the type and size of a message. Peerlab uses them to count the traffic.
 - `start`: runs whenever the node comes online, which is once before the first step and again after each outage. Allows for defining custom startup logic, e.g., finding peers.
@@ -119,7 +120,7 @@ The functions get `attacker` instead of `node`. It gives an attacker everything 
 
 - `attacker.node`: the `Node` of the attacker, with all calls listed above, such as `attacker.node.request(to, msg).await`. Each attacker also has the state of a normal node, `attacker.node.state()`.
 - `attacker.shared()`: the shared memory, to read.
-- `attacker.change_shared(|memory| ...)`: changes the shared memory. All attackers see the change in the next round.
+- `attacker.change_shared(|memory| ...)`: changes the shared memory. All attackers see the change in the next round. Changes of the same round happen in the order of the attackers’ numbers. The closure must own what it uses, so it usually needs `move`.
 - `attacker.config()`: the config, for example to list all attackers with `attacker_nodes()`.
 
 The `attack` value of the experiment is the shared memory at the beginning of a run. After that, Peerlab calls the functions of the trait:
@@ -260,7 +261,7 @@ A run returns one `Measurement` per measurement period. It has three fields:
 
 ### Compare protocols
 
-`parallel` runs several seeds at the same time, as many as there are CPU cores. This uses the CPU cores better than `threads`, if there are enough seeds and enough memory:
+`parallel` runs several seeds at the same time, as many as there are CPU cores. This uses the CPU cores better than `threads`, if there are enough seeds and enough memory. `threads` should then be 1, because every run starts its own threads:
 
 ```rust
 let seeds: Vec<u64> = (1..=8).collect();

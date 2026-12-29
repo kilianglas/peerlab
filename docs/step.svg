@@ -32,7 +32,7 @@
 <g>
 <g>
 <rect x='208' y='200' width='344' height='288' rx='8' fill='none' stroke='#8a8f98' stroke-width='1.25'/>
-<text x='224' y='224' font-size='13' font-weight='600' fill='#1f2328'>Protocol round: one node after another</text></g>
+<text x='224' y='224' font-size='13' font-weight='600' fill='#1f2328'>Protocol: all nodes at the same time</text></g>
 <g fill='none' stroke='#8a8f98' stroke-width='1.25'><path d='M265 281L313 267' marker-start='url(#loop-arrow)' marker-end='url(#loop-arrow)'/><path d='M343 271L386 300' marker-start='url(#loop-arrow)' marker-end='url(#loop-arrow)'/><path d='M260 297L289 332' marker-start='url(#loop-arrow)' marker-end='url(#loop-arrow)'/><path d='M313 354L356 385' marker-start='url(#loop-arrow)' marker-end='url(#loop-arrow)'/><path d='M415 304L489 272' marker-start='url(#loop-arrow)' marker-end='url(#loop-arrow)'/><path d='M289 357L261 388' marker-end='url(#loop-arrow)'/></g>
 <g fill='none' stroke='#c8372d' stroke-width='1.25'><path d='M475 335L416 315' marker-end='url(#loop-attack-arrow)'/><path d='M490 399L387 396' marker-end='url(#loop-attack-arrow)'/></g>
 <g><circle cx='250' cy='285' r='14' fill='#2a6fdb' fill-opacity='0.18' stroke='#2a6fdb' stroke-width='1.5'/><circle cx='330' cy='262' r='14' fill='#2a6fdb' fill-opacity='0.18' stroke='#2a6fdb' stroke-width='1.5'/><circle cx='300' cy='345' r='14' fill='#2a6fdb' fill-opacity='0.18' stroke='#2a6fdb' stroke-width='1.5'/><circle cx='400' cy='310' r='14' fill='#2a6fdb' fill-opacity='0.18' stroke='#2a6fdb' stroke-width='1.5'/><circle cx='370' cy='395' r='14' fill='#2a6fdb' fill-opacity='0.18' stroke='#2a6fdb' stroke-width='1.5'/></g>

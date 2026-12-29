@@ -1,5 +1,6 @@
 //! The number of threads must never change the result of a run.
 use peerlab::*;
+use std::future::Future;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
@@ -69,6 +70,13 @@ impl Protocol for Mixer {
 #[derive(Clone, Debug, PartialEq)]
 struct Memory(u64);
 impl Attack<Mixer> for Memory {
+    async fn start(attacker: &Attacker<'_, Mixer, Self>) {
+        let (id, before) = (attacker.node.id as u64, attacker.shared().0);
+        attacker.change_shared(move |all| all.0 = Rng::new(all.0, "start", &[id]).next());
+        assert_eq!(attacker.shared().0, before, "changes come at the end of the round");
+        attacker.node.request(attacker.node.id, Msg::Value(id)).await;
+        assert_ne!(attacker.shared().0, before);
+    }
     async fn step(attacker: &Attacker<'_, Mixer, Self>) {
         let (id, seen) = (attacker.node.id as u64, attacker.shared().0);
         attacker.change_shared(move |all| all.0 = Rng::new(all.0, "step", &[id, seen]).next());
@@ -226,5 +234,110 @@ fn waiting_for_anything_but_an_answer_fails() {
         public: |_: &Config| (),
         protocol: |_: &Config, _, _: &mut Rng| Waits,
         outages: Never, attack: Silent, application: Never, measure: OnlyTraffic,
+    });
+}
+
+/// All nodes ask nodes 0 and 1, which note who comes first.
+struct TwoRaces { step: f64, first: Vec<NodeId> }
+impl Protocol for TwoRaces {
+    type Message = ();
+    type Metrics = ();
+    type Public = ();
+    fn describe(_: &()) -> (&'static str, u64) { ("ask", 1) }
+    async fn step(node: &Node<'_, Self>) { node.request_all([(0, ()), (1, ())]).await; }
+    async fn receive(node: &Node<'_, Self>, from: NodeId, _: ()) -> Option<()> {
+        let mut state = node.state();
+        if state.step != node.now() { state.step = node.now(); state.first.push(from); }
+        None
+    }
+}
+#[derive(Clone)]
+struct SameWinner;
+impl<A, U> Measure<TwoRaces, A, U> for SameWinner {
+    type Result = usize;
+    fn measure(&mut self, net: &Network<TwoRaces>, _: &mut [()], _: &A, _: &U) -> usize {
+        let (a, b) = (net.state(0), net.state(1));
+        a.first.iter().zip(&b.first).filter(|(a, b)| a == b).count()
+    }
+}
+#[test]
+fn each_receiver_has_its_own_order() {
+    let same = run(&Experiment {
+        config: Config { seed: 3, nodes: 10, attackers: 0.0, step: 1.0, measure_every: 5000.0, duration: 5000.0, threads: 1 },
+        public: |_: &Config| (),
+        protocol: |_: &Config, _, _: &mut Rng| TwoRaces { step: -1.0, first: vec![] },
+        outages: Never, attack: Silent, application: Never, measure: SameWinner,
+    })[0].result;
+    assert!((400..600).contains(&same), "both nodes had the same first sender {same} times");
+}
+
+#[test]
+fn runs_with_threads_can_run_in_parallel() {
+    let expected = mixed(1500, 1, false);
+    for result in parallel(&[3, 3, 3, 3], |&threads| mixed(1500, threads, true)) { assert!(result == expected); }
+}
+
+/// Node 0 waits for only one of two requests, and then asks again.
+struct Hasty { answers: Vec<Option<u64>> }
+impl Protocol for Hasty {
+    type Message = u64;
+    type Metrics = ();
+    type Public = ();
+    fn describe(_: &u64) -> (&'static str, u64) { ("number", 1) }
+    async fn step(node: &Node<'_, Self>) {
+        if node.id != 0 { return; }
+        {
+            let mut slow = std::pin::pin!(node.request(1, 2));
+            let mut fast = std::pin::pin!(node.request(2, 0));
+            let first = std::future::poll_fn(|context| {
+                assert!(slow.as_mut().poll(context).is_pending());
+                fast.as_mut().poll(context)
+            });
+            let answer = first.await;
+            node.state().answers.push(answer);
+        }
+        let answers = node.request_all([(1, 1), (3, 0), (2, 0)]).await;
+        node.state().answers.extend(answers);
+    }
+    async fn receive(node: &Node<'_, Self>, _: NodeId, hops: u64) -> Option<u64> {
+        if hops > 0 { node.request(2, hops - 1).await; }
+        Some(10 * node.id as u64 + hops)
+    }
+}
+#[derive(Clone)]
+struct NodeThreeLeaves;
+impl Outages<Hasty> for NodeThreeLeaves {
+    fn step(&mut self, _: &Network<Hasty>, _: &mut Rng) -> Vec<Switch> { vec![Switch::Off(3)] }
+}
+#[derive(Clone)]
+struct ReadAnswers;
+impl<A, U> Measure<Hasty, A, U> for ReadAnswers {
+    type Result = Vec<Option<u64>>;
+    fn measure(&mut self, net: &Network<Hasty>, _: &mut [()], _: &A, _: &U) -> Self::Result { net.state(0).answers.clone() }
+}
+#[test]
+fn late_answers_are_ignored_and_answers_keep_their_order() {
+    let answers = run(&Experiment {
+        config: Config { seed: 1, nodes: 4, attackers: 0.0, step: 1.0, measure_every: 1.0, duration: 1.0, threads: 1 },
+        public: |_: &Config| (),
+        protocol: |_: &Config, _, _: &mut Rng| Hasty { answers: vec![] },
+        outages: NodeThreeLeaves, attack: Silent, application: Never, measure: ReadAnswers,
+    });
+    assert_eq!(answers[0].result, [Some(20), Some(11), None, Some(20)]);
+}
+
+#[derive(Clone)]
+struct SwitchTwice;
+impl Outages<Waits> for SwitchTwice {
+    fn step(&mut self, _: &Network<Waits>, _: &mut Rng) -> Vec<Switch> { vec![Switch::Off(0), Switch::On(0)] }
+}
+#[test]
+#[should_panic(expected = "node 0 switches twice")]
+fn a_node_switches_once_per_step() {
+    run(&Experiment {
+        config: Config { seed: 1, nodes: 2, attackers: 0.0, step: 1.0, measure_every: 1.0, duration: 1.0, threads: 1 },
+        public: |_: &Config| (),
+        protocol: |_: &Config, _, _: &mut Rng| Waits,
+        outages: SwitchTwice, attack: Silent, application: Never, measure: OnlyTraffic,
     });
 }

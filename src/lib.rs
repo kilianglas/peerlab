@@ -100,7 +100,7 @@ pub enum Switch {
     On(NodeId),
 }
 
-/// Decides in each step which honest nodes go offline or come back.
+/// Decides in each step which honest nodes go offline or come back, with at most one switch per node.
 pub trait Outages<P: Protocol>: Clone {
     fn step(&mut self, net: &Network<P>, rng: &mut Rng) -> Vec<Switch>;
 }
@@ -488,7 +488,7 @@ impl<P: Protocol, A: Attack<P>> Attacker<'_, P, A> {
     pub fn shared(&self) -> impl Deref<Target = A> + '_ {
         self.all.shared.try_read().expect("nothing changes the shared memory during a round")
     }
-    /// Changes the shared memory. All attackers see the change in the next round.
+    /// Changes the shared memory at the end of the round, in the order of the attackers' numbers.
     pub fn change_shared(&self, change: impl FnOnce(&mut A) + Send + 'static) {
         self.all.changes[self.node.group()].lock().unwrap().push(Box::new(change));
     }
@@ -630,6 +630,7 @@ pub fn run<
             if net.is_attacker(id) || online[id] == on {
                 continue;
             }
+            assert!(online[id] == net.online[id], "node {id} switches twice in one step");
             net.note([1, id, on as usize]);
             online[id] = on;
             if on { back.push(id) } else { leave.push(id) }
@@ -658,7 +659,7 @@ pub fn run<
     measurements
 }
 
-/// Runs `run` for every item, as many at a time as there are CPU cores, and returns the results in order.
+/// Runs `run` for every item, as many at a time as rayon has threads (one per CPU core), and returns the results in order.
 pub fn parallel<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
     items.par_iter().map(run).collect()
 }
