@@ -1,0 +1,7 @@
+[package]
+name = "peerlab"
+version = "0.1.0"
+edition = "2021"
+description = "Simulates peer-to-peer protocols under outages and attacks"
+repository = "https://github.com/kilianglas/peerlab"
+publish = false

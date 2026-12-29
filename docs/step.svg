@@ -1,0 +1,65 @@
+<svg xmlns='http://www.w3.org/2000/svg' font-family='-apple-system, Segoe UI, Helvetica, Arial, sans-serif' viewBox='0 0 760 552' role='img' aria-label='Every step changes the network, then runs all nodes in it' font-size='11.5'>
+<rect width='760' height='552' fill='#ffffff'/><defs><marker id='loop-arrow' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='6' markerHeight='6' orient='auto-start-reverse'><path d='M0 0L10 5L0 10z' fill='#8a8f98'/></marker><marker id='loop-attack-arrow' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='6' markerHeight='6' orient='auto-start-reverse'><path d='M0 0L10 5L0 10z' fill='#c8372d'/></marker></defs>
+<text x='24' y='28' font-size='15' font-weight='600' fill='#1f2328'>Every step changes the network, then runs all nodes in it</text>
+<g>
+<rect x='8' y='44' width='744' height='492' rx='12' fill='none' stroke='#59636e' stroke-width='1.25'/>
+<text x='24' y='68' font-size='13' font-weight='600' fill='#1f2328'>Experiment</text></g>
+<g transform='translate(0 32)'>
+<g fill='none' stroke='#8a8f98' stroke-width='1.25'><path d='M170 124H192' marker-end='url(#loop-arrow)'/><path d='M344 124H366' marker-end='url(#loop-arrow)'/><path d='M562 124H584' stroke-dasharray='4 3' marker-end='url(#loop-arrow)'/><path d='M464 88V72Q464 64 456 64H105Q97 64 97 72V88' marker-end='url(#loop-arrow)'/><path d='M660 88V72Q660 64 652 64H456' stroke-dasharray='4 3'/></g>
+<text x='280' y='56' text-anchor='middle' fill='#59636e'>next step, until the run ends</text>
+<text x='736' y='56' text-anchor='end' fill='#59636e'>after the last step of a period</text>
+<g>
+<rect x='24' y='88' width='146' height='72' rx='8' fill='none' stroke='#8a8f98' stroke-width='1.25'/>
+<text x='36' y='112' font-size='13' font-weight='600' fill='#1f2328'>1 Outages</text>
+<text x='36' y='130' fill='#59636e'>honest nodes go</text>
+<text x='36' y='146' fill='#59636e'>offline or come back</text></g>
+<g>
+<rect x='192' y='88' width='152' height='72' rx='8' fill='#eef2f7' stroke='#8a8f98' stroke-width='1.25'/>
+<text x='204' y='112' font-size='13' font-weight='600' fill='#1f2328'>2 Protocol round</text>
+<text x='204' y='130' fill='#59636e'>each online node</text>
+<text x='204' y='146' fill='#59636e'>runs its step</text></g>
+<g>
+<rect x='366' y='88' width='196' height='72' rx='8' fill='none' stroke='#8a8f98' stroke-width='1.25'/>
+<text x='378' y='112' font-size='13' font-weight='600' fill='#1f2328'>3 Application-level calls</text>
+<text x='378' y='130' fill='#59636e'>users look something up</text>
+<text x='378' y='146' fill='#59636e'>or publish it at some nodes</text></g>
+<g>
+<rect x='584' y='88' width='152' height='72' rx='8' fill='none' stroke='#8a8f98' stroke-width='1.25' stroke-dasharray='4 3'/>
+<text x='596' y='112' font-size='13' font-weight='600' fill='#1f2328'>4 Measurement</text>
+<text x='596' y='130' fill='#59636e'>once per period,</text>
+<text x='596' y='146' fill='#59636e'>not every step</text></g>
+<polygon points='200,160 336,160 544,200 216,200' fill='#eef2f7'/>
+<g>
+<g>
+<rect x='208' y='200' width='344' height='288' rx='8' fill='none' stroke='#8a8f98' stroke-width='1.25'/>
+<text x='224' y='224' font-size='13' font-weight='600' fill='#1f2328'>Protocol round: one node after another</text></g>
+<g fill='none' stroke='#8a8f98' stroke-width='1.25'><path d='M265 281L313 267' marker-start='url(#loop-arrow)' marker-end='url(#loop-arrow)'/><path d='M343 271L386 300' marker-start='url(#loop-arrow)' marker-end='url(#loop-arrow)'/><path d='M260 297L289 332' marker-start='url(#loop-arrow)' marker-end='url(#loop-arrow)'/><path d='M313 354L356 385' marker-start='url(#loop-arrow)' marker-end='url(#loop-arrow)'/><path d='M415 304L489 272' marker-start='url(#loop-arrow)' marker-end='url(#loop-arrow)'/><path d='M289 357L261 388' marker-end='url(#loop-arrow)'/></g>
+<g fill='none' stroke='#c8372d' stroke-width='1.25'><path d='M475 335L416 315' marker-end='url(#loop-attack-arrow)'/><path d='M490 399L387 396' marker-end='url(#loop-attack-arrow)'/></g>
+<g><circle cx='250' cy='285' r='14' fill='#2a6fdb' fill-opacity='0.18' stroke='#2a6fdb' stroke-width='1.5'/><circle cx='330' cy='262' r='14' fill='#2a6fdb' fill-opacity='0.18' stroke='#2a6fdb' stroke-width='1.5'/><circle cx='300' cy='345' r='14' fill='#2a6fdb' fill-opacity='0.18' stroke='#2a6fdb' stroke-width='1.5'/><circle cx='400' cy='310' r='14' fill='#2a6fdb' fill-opacity='0.18' stroke='#2a6fdb' stroke-width='1.5'/><circle cx='370' cy='395' r='14' fill='#2a6fdb' fill-opacity='0.18' stroke='#2a6fdb' stroke-width='1.5'/></g>
+<g><circle cx='250' cy='400' r='14' fill='none' stroke='#8a8f98' stroke-width='1.25' stroke-dasharray='3 3'/><circle cx='425' cy='256' r='14' fill='none' stroke='#8a8f98' stroke-width='1.25' stroke-dasharray='3 3'/></g>
+<g><circle cx='505' cy='265' r='14' fill='#c8372d' fill-opacity='0.3' stroke='#c8372d' stroke-width='1.5'/><circle cx='490' cy='340' r='14' fill='#c8372d' fill-opacity='0.3' stroke='#c8372d' stroke-width='1.5'/><circle cx='505' cy='400' r='14' fill='#c8372d' fill-opacity='0.3' stroke='#c8372d' stroke-width='1.5'/></g>
+<g fill='none' stroke-width='1.25' stroke-dasharray='4 3'><path d='M184 308L237 290' stroke='#2a6fdb'/><path d='M576 340L515 275' stroke='#c8372d'/><path d='M576 340H504' stroke='#c8372d'/><path d='M576 340L516 391' stroke='#c8372d'/></g>
+<g>
+<rect x='24' y='284' width='160' height='144' rx='8' fill='none' stroke='#2a6fdb' stroke-width='1.25'/>
+<text x='36' y='394' fill='#59636e'>metrics: own counts</text>
+<text x='36' y='410' fill='#59636e'>public data: read-only</text>
+<text x='36' y='308' font-size='13' font-weight='600' fill='#1f2328'>Protocol</text>
+<text x='36' y='326' fill='#1f2328'>one honest node</text>
+<text x='36' y='346' fill='#59636e'>step: regular tasks</text>
+<text x='36' y='362' fill='#59636e'>receive: answers</text>
+<text x='36' y='378' fill='#59636e'>start, stop: on, off</text></g>
+<g>
+<rect x='576' y='284' width='160' height='144' rx='8' fill='none' stroke='#c8372d' stroke-width='1.25'/>
+<text x='588' y='394' fill='#59636e'>start: before step 1</text>
+<text x='588' y='410' fill='#59636e'>metrics: own counts</text>
+<text x='588' y='308' font-size='13' font-weight='600' fill='#1f2328'>Attack</text>
+<text x='588' y='326' fill='#1f2328'>all attackers together</text>
+<text x='588' y='346' fill='#59636e'>shared memory</text>
+<text x='588' y='362' fill='#59636e'>step: own messages</text>
+<text x='588' y='378' fill='#59636e'>receive: lies, silence</text></g>
+<g><line x1='224' x2='536' y1='432' y2='432' stroke='#d9dde3'/><circle cx='231' cy='450' r='6' fill='#2a6fdb' fill-opacity='0.18' stroke='#2a6fdb' stroke-width='1.5'/><circle cx='311' cy='450' r='6' fill='#c8372d' fill-opacity='0.3' stroke='#c8372d' stroke-width='1.5'/><circle cx='403' cy='450' r='6' fill='none' stroke='#8a8f98' stroke-width='1.25' stroke-dasharray='3 3'/><path d='M224 471H246' fill='none' stroke='#8a8f98' stroke-width='1.25' marker-start='url(#loop-arrow)' marker-end='url(#loop-arrow)'/><path d='M396 471H418' fill='none' stroke='#8a8f98' stroke-width='1.25' marker-end='url(#loop-arrow)'/>
+<text x='243' y='454' fill='#59636e'>honest</text>
+<text x='323' y='454' fill='#59636e'>attacker</text>
+<text x='415' y='454' fill='#59636e'>offline</text>
+<text x='254' y='475' fill='#59636e'>request with answer</text>
+<text x='426' y='475' fill='#59636e'>without answer</text></g></g></g></svg>
