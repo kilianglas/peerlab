@@ -4,7 +4,7 @@ Peerlab simulates peer-to-peer protocols under outages and attacks. A protocol i
 
 **Status:** early prototype, about 540 lines of Rust without dependencies. It is not on crates.io yet, and no real protocol has been tried on it.
 
-Run the [gossip example](examples/gossip.rs):
+Run the [gossip example](examples/gossip/):
 
 ```sh
 cargo run --release --example gossip
@@ -23,7 +23,7 @@ An experiment has six parts:
 - **Measurements:** honest and attacker nodes can track metrics during their step functions or when receiving messages. At the end of each measurement period, the measurement logic reads these metrics, the traffic and the state of all nodes. Only the result that it returns is kept.
 - **Config:** the general values, such as network size, share of attackers, step length, measurement period, duration, seed and any protocol- or experiment-specific configuration values.
 
-The sections below describe the traits. The [gossip example](examples/gossip.rs) uses all six parts and shows the config.
+The sections below describe the traits. The [gossip example](examples/gossip/) uses all six parts and shows the config.
 
 ## `Node` and `Network`
 

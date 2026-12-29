@@ -278,3 +278,33 @@ fn start_can_join_and_tell_the_first_time_from_a_return() {
     let once = vec![(0.0, true)];
     assert_eq!(measurements[0].result, (vec![once.clone(), vec![(0.0, true), (5.0, false)], once], 8));
 }
+#[test]
+fn the_seed_decides_the_run_and_attacks_keep_the_conditions() {
+    #[derive(Clone)]
+    struct Ask;
+    impl Attack<Probe> for Ask {
+        fn step(attacker: &mut Attacker<Probe, Self>) { attacker.node.request(0, Msg::Ask); }
+    }
+    #[derive(Clone)]
+    struct AskRandom;
+    impl Application<Probe> for AskRandom {
+        fn use_network(&mut self, net: &mut Network<Probe>) {
+            for _ in 0..net.events(0.5) {
+                let author = net.pick();
+                net.node(author).request(1, Msg::Ask);
+            }
+        }
+    }
+    fn outcome<A: Attack<Probe>>(seed: u64, attack: A) -> (Vec<u64>, String) {
+        let config = Config { seed, nodes: 20, attackers: 0.3, step: 1.0, measure_every: 10.0, duration: 50.0 };
+        let protocol = |_: &Config, _, _: &mut Rng| Probe::default();
+        let outages = RandomOutages::new(0.2, 10.0);
+        let measurements = run(&Experiment { config, public: |_: &Config| (), protocol, outages, attack, application: AskRandom, measure: OnlyTraffic });
+        (measurements.iter().map(|m| m.conditions).collect(), format!("{:?}", measurements.iter().map(|m| &m.result).collect::<Vec<_>>()))
+    }
+    let (first, again, other, silent) = (outcome(1, Ask), outcome(1, Ask), outcome(2, Ask), outcome(1, Silent));
+    assert_eq!(first, again);
+    assert_ne!(first.0, other.0);
+    assert_eq!(first.0, silent.0);
+    assert_ne!(first.1, silent.1);
+}
