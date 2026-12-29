@@ -2,6 +2,7 @@
 mod engine;
 
 use engine::{own, run_tasks, Engine, Job, Start, Task};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::{Deref, DerefMut, Range};
@@ -657,10 +658,7 @@ pub fn run<
     measurements
 }
 
-/// Runs `run` for every item on its own thread and returns the results in order.
-pub fn parallel<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    std::thread::scope(|scope| {
-        let threads: Vec<_> = items.iter().map(|item| scope.spawn(|| run(item))).collect();
-        threads.into_iter().map(|t| t.join().expect("a run failed")).collect()
-    })
+/// Runs `run` for every item, as many at a time as there are CPU cores, and returns the results in order.
+pub fn parallel<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+    items.par_iter().map(run).collect()
 }

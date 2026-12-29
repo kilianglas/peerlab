@@ -2,7 +2,7 @@
 
 Peerlab simulates peer-to-peer protocols under outages and attacks. A protocol is the code of one node, written in Rust. Peerlab runs thousands of these nodes, delivers their messages, switches nodes off and on, and counts the traffic.
 
-**Status:** early prototype, about 1,000 lines of Rust without dependencies. It is not on crates.io yet, and no real protocol has been tried on it.
+**Status:** early prototype, about 1,000 lines of Rust. The only dependency is rayon, which runs the threads. It is not on crates.io yet, and no real protocol has been tried on it.
 
 Run the [gossip example](examples/gossip/):
 
@@ -67,7 +67,7 @@ In a step, all online nodes act at the same time. A step consists of rounds, and
 
 When several messages reach a node in the same round, it handles them one after another. The order of the senders is random and new in every round, so no node is favored.
 
-**Threads:** nodes in the same round can’t affect each other, so `threads` in the config can split them over several CPU cores. The result is the same for every number of threads. More threads only help in large networks: with 100,000 nodes, 8 threads were 4.5 to 5.4 times as fast as one on a 14-core laptop, but with 1,000 nodes they were no faster. `cargo run --release --example speed` measures this.
+**Threads:** nodes in the same round can’t affect each other, so `threads` in the config can split them over several CPU cores. The result is the same for every number of threads. More threads only help in large networks: with 100,000 nodes, 8 threads were about 5 times as fast as one on a 14-core laptop, but with 1,000 nodes only about 2 times. `cargo run --release --example speed` measures this.
 
 **Two rules for protocols:**
 
@@ -260,7 +260,7 @@ A run returns one `Measurement` per measurement period. It has three fields:
 
 ### Compare protocols
 
-`parallel` runs several seeds at the same time, each on its own thread. This uses the CPU cores better than `threads`, if there are enough seeds and enough memory:
+`parallel` runs several seeds at the same time, as many as there are CPU cores. This uses the CPU cores better than `threads`, if there are enough seeds and enough memory:
 
 ```rust
 let seeds: Vec<u64> = (1..=8).collect();

@@ -4,12 +4,11 @@
 //! next round, ordered by sender. So nodes of one round never see each other, and any thread can
 //! take any node.
 use crate::{mix, Cause, Network, Node, NodeId, Protocol, Run};
-use std::any::Any;
+use rayon::prelude::*;
+use rayon::{current_thread_index, ThreadPool, ThreadPoolBuilder};
 use std::future::{poll_fn, Future};
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Barrier, Mutex, RwLock, RwLockWriteGuard};
+use std::sync::{Mutex, RwLock, RwLockWriteGuard};
 use std::task::{Context, Poll, Waker};
 
 /// Nodes are split into this many groups. Threads take one group at a time.
@@ -73,6 +72,8 @@ pub(crate) struct Engine<M> {
     ports: Vec<RwLock<Port<M>>>,
     /// The events of this round and of the next one, for each thread that sent them.
     outboxes: [Vec<Outbox<M>>; 2],
+    /// `None` if the run uses one thread.
+    pool: Option<ThreadPool>,
 }
 impl<M> Engine<M> {
     pub fn new(nodes: usize, threads: usize) -> Self {
@@ -81,7 +82,12 @@ impl<M> Engine<M> {
             (0..threads).map(|_| (0..groups).map(|_| RwLock::default()).collect()).collect()
         };
         let port = || RwLock::new(Port { sent: vec![], answer: None, counter: 0, round: 0 });
-        Engine { ports: (0..groups).map(|_| port()).collect(), outboxes: [outboxes(), outboxes()] }
+        let pool = || ThreadPoolBuilder::new().num_threads(threads).build().expect("can't start the threads");
+        Engine {
+            ports: (0..groups).map(|_| port()).collect(),
+            outboxes: [outboxes(), outboxes()],
+            pool: (threads > 1).then(pool),
+        }
     }
     pub fn groups(&self) -> usize {
         self.ports.len()
@@ -164,10 +170,6 @@ struct Phase<'a, 'b, P: Protocol, F, S> {
     call: &'b (dyn Fn(usize, Node<'a, P>) -> Task<'a> + Sync),
     task: S,
     groups: Vec<Mutex<Tasks<F>>>,
-    next_group: AtomicUsize,
-    round: AtomicUsize,
-    events: AtomicUsize,
-    panic: Mutex<Option<Box<dyn Any + Send>>>,
 }
 
 /// Runs a task for each entry of `starts`, and all that they cause, until all have finished.
@@ -182,62 +184,34 @@ pub(crate) fn run_tasks<'a, P, F, S>(
     F: Future<Output = ()> + Send,
     S: Fn(Node<'a, P>, Job<'a, P::Message>) -> F + Sync,
 {
-    let threads = net.config.threads;
     let empty = |_| Mutex::new(Tasks { tasks: vec![], free: vec![] });
     let phase = Phase {
         net,
         call,
         task,
         groups: (0..net.engine.groups()).map(empty).collect(),
-        next_group: AtomicUsize::new(0),
-        round: AtomicUsize::new(0),
-        events: AtomicUsize::new(starts.len()),
-        panic: Mutex::new(None),
     };
+    let mut events = starts.len();
     let size = group_size(net.nodes());
     for (i, (to, start)) in starts.into_iter().enumerate() {
         let event = Event { to, order: (0, i as u64), what: What::Start(start) };
         own(&net.engine.outboxes[0][0][to / size]).push(event);
     }
-    let (barrier, done) = (Barrier::new(threads), AtomicBool::new(false));
-    std::thread::scope(|scope| {
-        let mut started = false;
-        loop {
-            let events = phase.events.swap(0, Relaxed);
-            if events == 0 || phase.panic.lock().unwrap().is_some() {
-                break;
+    let mut round = 0;
+    while events > 0 {
+        events = match &net.engine.pool {
+            Some(pool) if events >= FEW_EVENTS => pool.install(|| {
+                let groups = (0..net.engine.groups()).into_par_iter();
+                let thread = || current_thread_index().expect("the pool runs this");
+                groups.map_init(Vec::new, |buffer, group| phase.run_group(group, round, buffer, thread())).sum()
+            }),
+            _ => {
+                let mut buffer = vec![];
+                (0..net.engine.groups()).map(|group| phase.run_group(group, round, &mut buffer, 0)).sum()
             }
-            phase.next_group.store(0, Relaxed);
-            if threads == 1 || events < FEW_EVENTS {
-                phase.work(0);
-            } else {
-                if !std::mem::replace(&mut started, true) {
-                    for thread in 1..threads {
-                        let (phase, barrier, done) = (&phase, &barrier, &done);
-                        scope.spawn(move || loop {
-                            barrier.wait();
-                            if done.load(Relaxed) {
-                                break;
-                            }
-                            phase.work(thread);
-                            barrier.wait();
-                        });
-                    }
-                }
-                barrier.wait();
-                phase.work(0);
-                barrier.wait();
-            }
-            net.attack.end_round();
-            phase.round.fetch_add(1, Relaxed);
-        }
-        if started {
-            done.store(true, Relaxed);
-            barrier.wait();
-        }
-    });
-    if let Some(panic) = phase.panic.into_inner().unwrap() {
-        resume_unwind(panic);
+        };
+        net.attack.end_round();
+        round += 1;
     }
     let unfinished = |group: &Mutex<Tasks<F>>| group.lock().unwrap().tasks.iter().any(|task| task.is_some());
     assert!(!phase.groups.iter().any(unfinished), "a node waits for something that is no request");
@@ -249,38 +223,21 @@ where
     F: Future<Output = ()> + Send,
     S: Fn(Node<'a, P>, Job<'a, P::Message>) -> F + Sync,
 {
-    /// Runs groups until none is left in this round. A panic is kept, so that no thread waits forever.
-    fn work(&self, thread: usize) {
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let round = self.round.load(Relaxed);
-            let [now, next] = [round % 2, (round + 1) % 2].map(|i| &self.net.engine.outboxes[i]);
-            let (mut events, mut sent) = (vec![], 0);
-            loop {
-                let group = self.next_group.fetch_add(1, Relaxed);
-                if group >= self.groups.len() {
-                    break;
-                }
-                for outbox in now {
-                    events.append(&mut own(&outbox[group]));
-                }
-                if !events.is_empty() {
-                    sent += self.run_group(group, round, &mut events, &next[thread]);
-                }
-            }
-            self.events.fetch_add(sent, Relaxed);
-        }));
-        if let Err(panic) = result {
-            *self.panic.lock().unwrap() = Some(panic);
-        }
-    }
-    /// Returns how many events the group sent.
+    /// Handles the events of a group and returns how many it sent. `events` is an empty buffer.
     fn run_group(
         &self,
         group: usize,
         round: usize,
         events: &mut Vec<Event<P::Message>>,
-        outbox: &Outbox<P::Message>,
+        thread: usize,
     ) -> usize {
+        let [now, next] = [round % 2, (round + 1) % 2].map(|i| &self.net.engine.outboxes[i]);
+        for outbox in now {
+            events.append(&mut own(&outbox[group]));
+        }
+        if events.is_empty() {
+            return 0;
+        }
         events.sort_unstable_by_key(|event| (event.to, event.order));
         let mut tasks = self.groups[group].lock().unwrap();
         let port = &self.net.engine.ports[group];
@@ -317,7 +274,7 @@ where
         let mut port = own(port);
         let sent = port.sent.len();
         for event in port.sent.drain(..) {
-            own(&outbox[event.to / size]).push(event);
+            own(&next[thread][event.to / size]).push(event);
         }
         sent
     }

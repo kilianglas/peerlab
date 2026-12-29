@@ -6,3 +6,6 @@ description = "Simulates peer-to-peer protocols under outages and attacks"
 license = "MIT"
 repository = "https://github.com/kilianglas/peerlab"
 publish = false
+
+[dependencies]
+rayon = "1.12.0"
