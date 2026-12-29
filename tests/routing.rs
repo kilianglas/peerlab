@@ -12,23 +12,24 @@ impl Protocol for Probe {
     fn describe(m: &Msg) -> (&'static str, u64) {
         match m { Msg::Ask => ("ask", 10), Msg::Answer => ("answer", 7), Msg::Check => ("check", 3), Msg::Hop(_) => ("hop", 1) }
     }
-    fn receive(node: &mut Node<Self>, from: NodeId, m: Msg) -> Option<Msg> {
+    async fn receive(node: &Node<'_, Self>, from: NodeId, m: Msg) -> Option<Msg> {
         node.state().asked += 1;
         *node.metrics() += 1;
         match m {
-            Msg::Ask => { node.request(from, Msg::Check)?; Some(Msg::Answer) }
-            Msg::Check => { if node.state().nest { node.request(from, Msg::Ask); } Some(Msg::Answer) }
+            Msg::Ask => { node.request(from, Msg::Check).await?; Some(Msg::Answer) }
+            Msg::Check => { if node.state().nest { node.request(from, Msg::Ask).await; } Some(Msg::Answer) }
             Msg::Hop(n) => { let now = node.now(); node.state().hops.push((n, now)); node.state().last = Some((n, now)); None }
             Msg::Answer => None,
         }
     }
-    fn step(node: &mut Node<Self>) {
+    async fn step(node: &Node<'_, Self>) {
         let now = node.now();
-        if let Some((n, t)) = node.state().last {
-            if t < now { node.state().last = None; let to = node.id + 1; if to < node.nodes() { node.request(to, Msg::Hop(n + 1)); } }
+        let last = node.state().last;
+        if let Some((n, t)) = last {
+            if t < now { node.state().last = None; let to = node.id + 1; if to < node.nodes() { node.request(to, Msg::Hop(n + 1)).await; } }
         }
     }
-    fn start(node: &mut Node<Self>) { node.state().starts += 1; }
+    async fn start(node: &Node<'_, Self>) { node.state().starts += 1; }
 }
 #[derive(Clone)]
 struct Once(fn(&mut Network<Probe>));
@@ -53,14 +54,14 @@ impl<A, U> Measure<Probe, A, U> for Seen {
     }
 }
 fn probe<O: Outages<Probe>>(nodes: usize, outages: O, nest: bool, application: Once) -> Vec<Measurement<Result>> {
-    let config = Config { seed: 1, nodes, attackers: 0.0, step: 1.0, measure_every: 20.0, duration: 20.0 };
+    let config = Config { seed: 1, nodes, attackers: 0.0, step: 1.0, measure_every: 20.0, duration: 20.0, threads: 1 };
     let protocol = move |_: &Config, _, _: &mut Rng| Probe { nest, ..Probe::default() };
     run(&Experiment { config, public: |_: &Config| (), protocol, outages, attack: Silent, application, measure: Seen })
 }
 #[test]
 fn nested_requests_keep_the_cause() {
     let measurements = probe(3, Never, false, Once(|net| {
-        assert_eq!(net.node(0).request(1, Msg::Ask), Some(Msg::Answer));
+        assert_eq!(net.call(0, |node| async move { node.request(1, Msg::Ask).await }), Some(Msg::Answer));
         assert_eq!((net.state(0).asked, net.state(1).asked), (1, 1));
     }));
     let sent: Vec<_> = measurements[0].result.traffic.counts.iter().map(|(k, t)| (k.message, k.cause, t.messages, t.bytes)).collect();
@@ -70,13 +71,13 @@ fn nested_requests_keep_the_cause() {
 }
 #[test]
 fn stored_messages_move_one_hop_per_step() {
-    let measurements = probe(10, Never, false, Once(|net| { net.node(0).request(1, Msg::Hop(0)); }));
+    let measurements = probe(10, Never, false, Once(|net| { net.call(0, |node| async move { node.request(1, Msg::Hop(0)).await }); }));
     assert_eq!(measurements[0].result.hops, 9);
 }
 #[test]
 #[should_panic(expected = "nested requests")]
 fn endless_requests_stop() {
-    probe(2, Never, true, Once(|net| { net.node(0).request(1, Msg::Ask); }));
+    probe(2, Never, true, Once(|net| { net.call(0, |node| async move { node.request(1, Msg::Ask).await }); }));
 }
 #[derive(Clone)]
 struct OffOn;
@@ -88,7 +89,7 @@ impl<P: Protocol> Outages<P> for OffOn {
 #[test]
 fn offline_nodes_get_nothing_but_traffic_counts() {
     let measurements = probe(3, OffOn, false, Once(|net| {
-        assert_eq!(net.node(0).request(1, Msg::Ask), None);
+        assert_eq!(net.call(0, |node| async move { node.request(1, Msg::Ask).await }), None);
         assert_eq!(net.state(1).asked, 0);
     }));
     assert_eq!(measurements[0].result.traffic.counts.values().map(|t| t.messages).sum::<u64>(), 1);
@@ -112,7 +113,7 @@ fn attackers_are_fixed_and_always_online() {
         }
     }
     let attackers = |seed, share| {
-        let config = Config { seed, nodes: 100, attackers: share, step: 1.0, measure_every: 1.0, duration: 4.0 };
+        let config = Config { seed, nodes: 100, attackers: share, step: 1.0, measure_every: 1.0, duration: 4.0, threads: 1 };
         let protocol = |_: &Config, _, _: &mut Rng| Probe::default();
         let measurements = run(&Experiment { config, public: |_: &Config| (), protocol, outages: Off, attack: Silent, application: Never, measure: Read });
         assert!(measurements.iter().all(|m| m.result == measurements[0].result));
@@ -124,8 +125,8 @@ fn attackers_are_fixed_and_always_online() {
 }
 #[test]
 fn metrics_and_traffic_start_again_after_each_period() {
-    let config = Config { seed: 1, nodes: 3, attackers: 0.0, step: 1.0, measure_every: 1.0, duration: 2.0 };
-    let application = Once(|net| { net.node(0).request(1, Msg::Hop(0)); });
+    let config = Config { seed: 1, nodes: 3, attackers: 0.0, step: 1.0, measure_every: 1.0, duration: 2.0, threads: 1 };
+    let application = Once(|net| { net.call(0, |node| async move { node.request(1, Msg::Hop(0)).await }); });
     let protocol = |_: &Config, _, _: &mut Rng| Probe::default();
     let measurements = run(&Experiment { config, public: |_: &Config| (), protocol, outages: Never, attack: Silent, application, measure: Seen });
     let results: Vec<_> = measurements.iter().map(|m| (m.end, m.result.received, m.result.sent.clone())).collect();
@@ -133,7 +134,7 @@ fn metrics_and_traffic_start_again_after_each_period() {
 }
 #[test]
 fn only_traffic_needs_no_metrics_or_application() {
-    let config = Config { seed: 1, nodes: 3, attackers: 0.0, step: 1.0, measure_every: 1.0, duration: 1.0 };
+    let config = Config { seed: 1, nodes: 3, attackers: 0.0, step: 1.0, measure_every: 1.0, duration: 1.0, threads: 1 };
     let protocol = |_: &Config, _, _: &mut Rng| Probe::default();
     let measurements = run(&Experiment { config, public: |_: &Config| (), protocol, outages: Never, attack: Silent, application: Never, measure: OnlyTraffic });
     assert!(measurements[0].result.counts.is_empty());
@@ -143,13 +144,13 @@ fn start_runs_once_per_attacker_before_the_first_step() {
     #[derive(Clone)]
     struct Log(Vec<(NodeId, f64, usize)>);
     impl Attack<Probe> for Log {
-        fn start(attacker: &mut Attacker<Probe, Self>) {
+        async fn start(attacker: &Attacker<'_, Probe, Self>) {
             let entry = (attacker.node.id, attacker.node.now(), attacker.config().attacker_nodes().len());
-            attacker.shared().0.push(entry);
+            attacker.change_shared(move |log| log.0.push(entry));
             let honest = attacker.config().honest_nodes().start;
-            attacker.node.request(honest, Msg::Hop(0));
+            attacker.node.request(honest, Msg::Hop(0)).await;
         }
-        fn step(attacker: &mut Attacker<Probe, Self>) { assert_eq!(attacker.shared().0.len(), 2); }
+        async fn step(attacker: &Attacker<'_, Probe, Self>) { assert_eq!(attacker.shared().0.len(), 2); }
     }
     #[derive(Clone)]
     struct Read;
@@ -157,7 +158,7 @@ fn start_runs_once_per_attacker_before_the_first_step() {
         type Result = (Log, Traffic);
         fn measure(&mut self, net: &Network<Probe>, _: &mut [u32], attack: &Log, _: &U) -> Self::Result { (attack.clone(), net.traffic()) }
     }
-    let config = Config { seed: 1, nodes: 3, attackers: 0.67, step: 1.0, measure_every: 3.0, duration: 3.0 };
+    let config = Config { seed: 1, nodes: 3, attackers: 0.67, step: 1.0, measure_every: 3.0, duration: 3.0, threads: 1 };
     let protocol = |_: &Config, _, _: &mut Rng| Probe::default();
     let measurements = run(&Experiment { config, public: |_: &Config| (), protocol, outages: Never, attack: Log(vec![]), application: Never, measure: Read });
     let (log, traffic) = &measurements[0].result;
@@ -171,13 +172,13 @@ fn stop_runs_once_while_the_node_is_online() {
     #[derive(Default)]
     struct Leave { left: Vec<NodeId>, stops: usize }
     impl Protocol for Leave {
-        fn step(_: &mut Node<Self>) {}
+        async fn step(_: &Node<'_, Self>) {}
         type Message = ();
         type Metrics = ();
     type Public = ();
         fn describe(_: &()) -> (&'static str, u64) { ("goodbye", 1) }
-        fn receive(node: &mut Node<Self>, from: NodeId, _: ()) -> Option<()> { node.state().left.push(from); Some(()) }
-        fn stop(node: &mut Node<Self>) { node.state().stops += 1; assert_eq!(node.request(0, ()), Some(())); }
+        async fn receive(node: &Node<'_, Self>, from: NodeId, _: ()) -> Option<()> { node.state().left.push(from); Some(()) }
+        async fn stop(node: &Node<'_, Self>) { node.state().stops += 1; assert_eq!(node.request(0, ()).await, Some(())); }
     }
     #[derive(Clone)]
     struct Off;
@@ -192,7 +193,7 @@ fn stop_runs_once_while_the_node_is_online() {
             (net.state(0).left.clone(), (0..3).map(|i| net.state(i).stops).collect(), net.is_online(1))
         }
     }
-    let config = Config { seed: 1, nodes: 3, attackers: 0.0, step: 1.0, measure_every: 2.0, duration: 2.0 };
+    let config = Config { seed: 1, nodes: 3, attackers: 0.0, step: 1.0, measure_every: 2.0, duration: 2.0, threads: 1 };
     let protocol = |_: &Config, _, _: &mut Rng| Leave::default();
     let measurements = run(&Experiment { config, public: |_: &Config| (), protocol, outages: Off, attack: Silent, application: Never, measure: Read });
     assert_eq!(measurements[0].result, (vec![1], vec![0, 1, 0], false));    // once, although the rule repeats it
@@ -203,17 +204,17 @@ struct Beacon { slot: u64, value: u64 }
 fn nodes_share_public_data_that_depends_on_the_seed() {
     struct Reader { values: Vec<u64> }
     impl Protocol for Reader {
-        fn receive(_: &mut Node<Self>, _: NodeId, _: Self::Message) -> Option<Self::Message> { None }
+        async fn receive(_: &Node<'_, Self>, _: NodeId, _: Self::Message) -> Option<Self::Message> { None }
         type Message = ();
         type Metrics = ();
     type Public = Beacon;
         fn describe(_: &()) -> (&'static str, u64) { ("", 0) }
-        fn step(node: &mut Node<Self>) {
+        async fn step(node: &Node<'_, Self>) {
             assert_eq!(node.public().slot, (node.now() / 12.0) as u64, "updated before the nodes run");
             let value = node.public().value;
             node.state().values.push(value);
         }
-        fn start(node: &mut Node<Self>) { assert_ne!(node.public().value, 0, "updated before the first start"); }
+        async fn start(node: &Node<'_, Self>) { assert_ne!(node.public().value, 0, "updated before the first start"); }
         fn update_public(beacon: &mut Beacon, now: f64, rng: &mut Rng) {
             let slot = (now / 12.0) as u64;
             if now == 0.0 || slot > beacon.slot { *beacon = Beacon { slot, value: rng.next() }; }
@@ -232,7 +233,7 @@ fn nodes_share_public_data_that_depends_on_the_seed() {
     }
     let runs = parallel(&[1, 1, 2], |&seed| {
         run(&Experiment {
-            config: Config { seed, nodes: 5, attackers: 0.0, step: 6.0, measure_every: 24.0, duration: 24.0 },
+            config: Config { seed, nodes: 5, attackers: 0.0, step: 6.0, measure_every: 24.0, duration: 24.0, threads: 1 },
             public: |_: &Config| Beacon { slot: 0, value: 0 },
             protocol: |_: &Config, _, _: &mut Rng| Reader { values: vec![] },
             outages: Never, attack: Silent, application: Never, measure: Read,
@@ -250,15 +251,16 @@ fn start_can_join_and_tell_the_first_time_from_a_return() {
         type Metrics = ();
     type Public = ();
         fn describe(_: &()) -> (&'static str, u64) { ("join", 1) }
-        fn start(node: &mut Node<Self>) {
+        async fn start(node: &Node<'_, Self>) {
             let (now, first) = (node.now(), node.state().known.is_empty());
             node.state().log.push((now, first));
-            for entry in node.state().entry_points.clone() {
-                if node.request(entry, ()).is_some() { node.state().known.push(entry); break; }
+            let entry_points = node.state().entry_points.clone();
+            for entry in entry_points {
+                if node.request(entry, ()).await.is_some() { node.state().known.push(entry); break; }
             }
         }
-        fn receive(_: &mut Node<Self>, _: NodeId, _: ()) -> Option<()> { Some(()) }
-        fn step(node: &mut Node<Self>) { assert!(!node.state().known.is_empty(), "start ran before the first step"); }
+        async fn receive(_: &Node<'_, Self>, _: NodeId, _: ()) -> Option<()> { Some(()) }
+        async fn step(node: &Node<'_, Self>) { assert!(!node.state().known.is_empty(), "start ran before the first step"); }
     }
     #[derive(Clone)]
     struct Read;
@@ -269,7 +271,7 @@ fn start_can_join_and_tell_the_first_time_from_a_return() {
             ((0..3).map(|i| net.state(i).log.clone()).collect(), sent)
         }
     }
-    let config = Config { seed: 1, nodes: 3, attackers: 0.0, step: 1.0, measure_every: 10.0, duration: 10.0 };
+    let config = Config { seed: 1, nodes: 3, attackers: 0.0, step: 1.0, measure_every: 10.0, duration: 10.0, threads: 1 };
     let protocol = |config: &Config, id, _: &mut Rng| {
         let entry_points = config.honest_nodes().filter(|&entry| entry != id).collect();
         Join { entry_points, known: vec![], log: vec![] }
@@ -283,7 +285,7 @@ fn the_seed_decides_the_run_and_attacks_keep_the_conditions() {
     #[derive(Clone)]
     struct Ask;
     impl Attack<Probe> for Ask {
-        fn step(attacker: &mut Attacker<Probe, Self>) { attacker.node.request(0, Msg::Ask); }
+        async fn step(attacker: &Attacker<'_, Probe, Self>) { attacker.node.request(0, Msg::Ask).await; }
     }
     #[derive(Clone)]
     struct AskRandom;
@@ -291,12 +293,12 @@ fn the_seed_decides_the_run_and_attacks_keep_the_conditions() {
         fn use_network(&mut self, net: &mut Network<Probe>) {
             for _ in 0..net.events(0.5) {
                 let author = net.pick();
-                net.node(author).request(1, Msg::Ask);
+                net.call(author, |node| async move { node.request(1, Msg::Ask).await });
             }
         }
     }
     fn outcome<A: Attack<Probe>>(seed: u64, attack: A) -> (Vec<u64>, String) {
-        let config = Config { seed, nodes: 20, attackers: 0.3, step: 1.0, measure_every: 10.0, duration: 50.0 };
+        let config = Config { seed, nodes: 20, attackers: 0.3, step: 1.0, measure_every: 10.0, duration: 50.0, threads: 1 };
         let protocol = |_: &Config, _, _: &mut Rng| Probe::default();
         let outages = RandomOutages::new(0.2, 10.0);
         let measurements = run(&Experiment { config, public: |_: &Config| (), protocol, outages, attack, application: AskRandom, measure: OnlyTraffic });

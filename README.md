@@ -2,7 +2,7 @@
 
 Peerlab simulates peer-to-peer protocols under outages and attacks. A protocol is the code of one node, written in Rust. Peerlab runs thousands of these nodes, delivers their messages, switches nodes off and on, and counts the traffic.
 
-**Status:** early prototype, about 540 lines of Rust without dependencies. It is not on crates.io yet, and no real protocol has been tried on it.
+**Status:** early prototype, about 1,000 lines of Rust without dependencies. It is not on crates.io yet, and no real protocol has been tried on it.
 
 Run the [gossip example](examples/gossip/):
 
@@ -21,7 +21,7 @@ An experiment has six parts:
 - **Attack logic:** the shared memory and code of all attacker nodes. Defines step function and message-processing logic like honest protocol nodes, but has access to shared state. A fixed share of the nodes are attackers for the whole run; honest nodes are never taken over.
 - **Application-level calls (optional):** allows to implement any application-level logic for experiments, e.g., publishing messages on a gossip network or performing lookups in a DHT.
 - **Measurements:** honest and attacker nodes can track metrics during their step functions or when receiving messages. At the end of each measurement period, the measurement logic reads these metrics, the traffic and the state of all nodes. Only the result that it returns is kept.
-- **Config:** the general values, such as network size, share of attackers, step length, measurement period, duration, seed and any protocol- or experiment-specific configuration values.
+- **Config:** the general values, such as network size, share of attackers, step length, measurement period, duration, seed, number of threads and any protocol- or experiment-specific configuration values.
 
 The sections below describe the traits. The [gossip example](examples/gossip/) uses all six parts and shows the config.
 
@@ -36,8 +36,10 @@ The functions of the traits reach the network through one of these types:
 The functions of a protocol get `node` instead of `self`. Its calls are all that a node can see and do:
 
 - `node.id`: the number of this node, which other nodes use as its address. A protocol should use it only for that. If it broke ties by the lowest number, for example, honest nodes would always win, because they have the lowest numbers.
-- `node.state()`: the node’s own state, to read and change. A node can’t hold a reference into it during a request, because the state may change.
-- `node.request(to, msg)`: sends a message to another node and returns the answer. It calls `receive` of the other node at once, so the answer arrives in the same step. Note, that a node can send its own requests as part of its `receive` logic before it answers.
+- `node.state()`: the node’s own state, to read and change. It can’t be held while the node waits for an answer, because the state may change. The compiler checks this.
+- `node.request(to, msg).await`: sends a message to another node and waits for the answer, which arrives in the same step. The node can receive messages meanwhile. A node can also send its own requests in `receive` before it answers.
+- `node.request_all(messages).await`: sends several messages at the same time, given as `(to, msg)`, and waits for all answers. They have the same order as the messages.
+- `node.send(to, msg)`: sends a message without waiting for an answer.
 - `node.rng()`: the node’s own random numbers. They depend only on the seed and the node, so a run can be repeated.
 - `node.now()`: the time since the start of the run, in seconds. It stays the same during a step.
 - `node.nodes()`: the number of nodes in the network, including attackers and offline nodes.
@@ -54,9 +56,23 @@ All three users of `Network` can read these. An `id` is the number of a node, of
 
 Only applications can also act:
 
-- `net.node(id)`: the `Node` of an online node, to act as its user. The application can call the functions of the protocol with it.
+- `net.call(id, |node| async move { ... })`: acts as the user of an online node and returns the result. The application can call the functions of the protocol with `node`.
+- `net.call_all(calls, |node, input| async move { ... })`: makes several calls at the same time, given as `(id, input)`. The results have the same order as the calls.
 - `net.pick()`: a random honest online node.
 - `net.events(per_second)`: how many random events happen in this step, for example how many messages users publish.
+
+## Steps and rounds
+
+In a step, all online nodes act at the same time. A step consists of rounds, and a message arrives in the round after the one in which it was sent. The step ends when all nodes have finished and no message is left. A lookup over 5 hops takes 11 rounds, but it still finishes within one step.
+
+When several messages reach a node in the same round, it handles them one after another. The order of the senders is random and new in every round, so no node is favored.
+
+**Threads:** nodes in the same round can’t affect each other, so `threads` in the config can split them over several CPU cores. The result is the same for every number of threads. More threads only help in large networks: with 100,000 nodes, 8 threads were 4.5 to 5.4 times as fast as one on a 14-core laptop, but with 1,000 nodes they were no faster. `cargo run --release --example speed` measures this.
+
+**Two rules for protocols:**
+
+- Don’t loop over a `HashMap` or `HashSet` to send messages or draw random numbers. Rust gives them another order in every run. `BTreeMap` and `BTreeSet` always have the same order.
+- Read the state again after an `.await`, because `receive` may have changed it.
 
 ## `Protocol` trait
 
@@ -68,11 +84,11 @@ trait Protocol: Sized {
     type Metrics: Default;                                       // what each node counts, () for nothing
     type Public;                                                 // what all nodes know, () for nothing
     fn describe(msg: &Self::Message) -> (&'static str, u64);     // type and bytes, for the traffic
-    fn start(node: &mut Node<Self>) {}                           // at the beginning and after each outage
-    fn step(node: &mut Node<Self>);                              // every step while online
-    fn receive(node: &mut Node<Self>, from: NodeId, msg: Self::Message)
+    async fn start(node: &Node<'_, Self>) {}                     // at the beginning and after each outage
+    async fn step(node: &Node<'_, Self>);                        // every step while online
+    async fn receive(node: &Node<'_, Self>, from: NodeId, msg: Self::Message)
         -> Option<Self::Message>;                                // the answer, if there is one
-    fn stop(node: &mut Node<Self>) {}                            // right before going offline
+    async fn stop(node: &Node<'_, Self>) {}                      // right before going offline
     fn update_public(public: &mut Self::Public, now: f64, rng: &mut Rng) {}    // every step, before the nodes
 }
 ```
@@ -92,24 +108,25 @@ The type that implements `Attack` holds the memory that **all** attackers share.
 
 ```rust
 trait Attack<P: Protocol>: Clone + 'static {
-    fn start(attacker: &mut Attacker<P, Self>) {}        // once for each attacker, before the first step
-    fn step(attacker: &mut Attacker<P, Self>) {}         // every step, for each attacker
-    fn receive(attacker: &mut Attacker<P, Self>, from: NodeId, msg: P::Message)
+    async fn start(attacker: &Attacker<'_, P, Self>) {}  // once for each attacker, before the first step
+    async fn step(attacker: &Attacker<'_, P, Self>) {}   // every step, for each attacker
+    async fn receive(attacker: &Attacker<'_, P, Self>, from: NodeId, msg: P::Message)
         -> Option<P::Message> { None }
 }
 ```
 
 The functions get `attacker` instead of `node`. It gives an attacker everything that a normal node has, and more:
 
-- `attacker.node`: the `Node` of the attacker, with all calls listed above, such as `attacker.node.request(to, msg)`. Each attacker also has the state of a normal node, `attacker.node.state()`.
-- `attacker.shared()`: the shared memory, to read and change.
+- `attacker.node`: the `Node` of the attacker, with all calls listed above, such as `attacker.node.request(to, msg).await`. Each attacker also has the state of a normal node, `attacker.node.state()`.
+- `attacker.shared()`: the shared memory, to read.
+- `attacker.change_shared(|memory| ...)`: changes the shared memory. All attackers see the change in the next round.
 - `attacker.config()`: the config, for example to list all attackers with `attacker_nodes()`.
 
 The `attack` value of the experiment is the shared memory at the beginning of a run. After that, Peerlab calls the functions of the trait:
 
 - `start`: runs once for each attacker, before the first step.
 - `step`: runs in every step for each attacker. This contains what attackers do on their own, e.g., flooding other nodes with messages.
-- `receive`: handles a message from another node and returns the answer. Without it, attackers never answer. To act honestly in some cases, it can call the protocol: `Gossip::receive(&mut attacker.node, from, msg)`.
+- `receive`: handles a message from another node and returns the answer. Without it, attackers never answer. To act honestly in some cases, it can call the protocol: `Gossip::receive(&attacker.node, from, msg).await`.
 
 There is no `stop`, because attackers are always online and outages don’t affect them. An attacker that wants to look offline stays silent. `Silent` is an included attack that does nothing and works for every protocol.
 
@@ -125,7 +142,7 @@ trait Application<P: Protocol>: Clone {
 }
 ```
 
-The function gets the whole network as `net`, with all calls of `Network`. It usually picks a node with `net.pick()` and acts as its user with `net.node(id)`.
+The function gets the whole network as `net`, with all calls of `Network`. It usually picks a node with `net.pick()` and acts as its user with `net.call`.
 
 The `application` value of the experiment is its memory at the beginning of a run. After that, Peerlab calls the function of the trait:
 
@@ -243,7 +260,7 @@ A run returns one `Measurement` per measurement period. It has three fields:
 
 ### Compare protocols
 
-`parallel` runs several seeds at the same time:
+`parallel` runs several seeds at the same time, each on its own thread. This uses the CPU cores better than `threads`, if there are enough seeds and enough memory:
 
 ```rust
 let seeds: Vec<u64> = (1..=8).collect();
@@ -266,7 +283,7 @@ Run both protocols with the same general config, outage rule, seeds and applicat
 
 In a second mode, time jumps from event to event instead of moving in fixed steps. Answers arrive after a delay or not at all, a rule sets the delay and loss of each message, and nodes use timers. Open questions:
 
-- **Can one protocol run in both modes?** A node would have to pause while it waits for an answer. Rust’s `async` could allow this, if it stays readable and fast enough. This should be tried first.
+- **Can one protocol run in both modes?** Nodes can already pause while they wait for an answer, because their functions are `async`. What is missing are timers and delays.
 - **When do rules, applications and measurements run?** Without steps, they have to say when they want to be called next.
 - **Do messages share bandwidth?** For file sharing and streaming, several messages at the same time should slow each other down.
 

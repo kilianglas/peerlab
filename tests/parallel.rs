@@ -1,0 +1,230 @@
+//! The number of threads must never change the result of a run.
+use peerlab::*;
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Msg { Value(u64), Forward(NodeId, u64), Quiet(u64) }
+
+/// Mixes everything a node sees into `hash`, so that any other order gives another state.
+#[derive(Clone, Debug, PartialEq)]
+struct Mixer { hash: u64, slow: bool }
+
+fn mix_in(node: &Node<'_, Mixer>, values: [u64; 3]) -> u64 {
+    let random = node.rng().next();
+    if node.state().slow {
+        // Makes the threads take the nodes in another order in every run.
+        for _ in 0..random % 3 { std::thread::yield_now(); }
+    }
+    let hash = Rng::new(node.state().hash, "mix", &[values[0], values[1], values[2], random]).next();
+    node.state().hash = hash;
+    let mut metrics = node.metrics();
+    *metrics = metrics.rotate_left(5) ^ hash;
+    hash
+}
+
+impl Protocol for Mixer {
+    type Message = Msg;
+    type Metrics = u64;
+    type Public = u64;
+    fn describe(m: &Msg) -> (&'static str, u64) {
+        match m { Msg::Value(_) => ("value", 10), Msg::Forward(..) => ("forward", 20), Msg::Quiet(_) => ("quiet", 5) }
+    }
+    fn update_public(public: &mut u64, _: f64, rng: &mut Rng) { *public = rng.next(); }
+    async fn start(node: &Node<'_, Self>) {
+        let answer = node.request(0, Msg::Value(1)).await;
+        mix_in(node, [1, 0, matches!(answer, Some(Msg::Value(_))) as u64]);
+    }
+    async fn stop(node: &Node<'_, Self>) {
+        node.send(1, Msg::Quiet(2));
+        mix_in(node, [2, 0, 0]);
+    }
+    async fn step(node: &Node<'_, Self>) {
+        let hash = mix_in(node, [3, *node.public(), node.now() as u64]);
+        let n = node.nodes();
+        let any = |salt: u64| Rng::new(hash, "peer", &[salt]).below(n);
+        node.send(any(1) % 3, Msg::Quiet(hash));             // many senders, few targets
+        node.request(node.id, Msg::Value(hash)).await;       // a message to itself
+        node.request(any(2), Msg::Forward(node.id, hash)).await;         // comes back to this node
+        let answers = node.request_all((3..6).map(|i| (any(i), Msg::Value(i)))).await;
+        for (i, answer) in answers.into_iter().enumerate() {
+            let Some(Msg::Value(value)) = answer else { continue };
+            mix_in(node, [4, i as u64, value]);
+        }
+    }
+    async fn receive(node: &Node<'_, Self>, from: NodeId, message: Msg) -> Option<Msg> {
+        match message {
+            Msg::Quiet(value) => { mix_in(node, [5, from as u64, value]); None }
+            Msg::Value(value) => Some(Msg::Value(mix_in(node, [6, from as u64, value]))),
+            Msg::Forward(to, value) => {
+                mix_in(node, [7, from as u64, value]);
+                let answer = node.request(to, Msg::Value(value)).await;
+                mix_in(node, [8, to as u64, answer.is_some() as u64]);
+                answer
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Memory(u64);
+impl Attack<Mixer> for Memory {
+    async fn step(attacker: &Attacker<'_, Mixer, Self>) {
+        let (id, seen) = (attacker.node.id as u64, attacker.shared().0);
+        attacker.change_shared(move |all| all.0 = Rng::new(all.0, "step", &[id, seen]).next());
+        Mixer::step(&attacker.node).await;
+    }
+    async fn receive(attacker: &Attacker<'_, Mixer, Self>, from: NodeId, m: Msg) -> Option<Msg> {
+        let (id, seen) = (attacker.node.id as u64, attacker.shared().0);
+        attacker.change_shared(move |all| all.0 = Rng::new(all.0, "receive", &[id, from as u64, seen]).next());
+        Mixer::receive(&attacker.node, from, m).await
+    }
+}
+
+#[derive(Clone)]
+struct Users(Vec<Option<Msg>>);
+impl Application<Mixer> for Users {
+    fn use_network(&mut self, net: &mut Network<Mixer>) {
+        let mut calls: Vec<_> = (0..net.events(3.0)).map(|i| (net.pick(), i as u64)).collect();
+        calls.push((net.pick(), 99));
+        calls.push(*calls.last().unwrap());                  // the same node twice
+        self.0 = net.call_all(calls, |node, value| async move {
+            node.request(value as usize % node.nodes(), Msg::Forward(node.id, value)).await
+        });
+    }
+}
+
+#[derive(Clone)]
+struct Everything;
+type State = (Vec<Mixer>, Vec<u64>, Vec<Vec<(Kind, Count)>>, Memory, Vec<Option<Msg>>, Traffic);
+impl Measure<Mixer, Memory, Users> for Everything {
+    type Result = State;
+    fn measure(&mut self, net: &Network<Mixer>, metrics: &mut [u64], attack: &Memory, users: &Users) -> State {
+        let states = (0..net.nodes()).map(|i| Mixer { slow: false, ..net.state(i).clone() }).collect();
+        let traffic = (0..net.nodes()).map(|i| net.traffic_of(i)).collect();
+        (states, metrics.to_vec(), traffic, attack.clone(), users.0.clone(), net.traffic())
+    }
+}
+
+fn mixed(nodes: usize, threads: usize, slow: bool) -> Vec<Measurement<State>> {
+    run(&Experiment {
+        config: Config { seed: 7, nodes, attackers: 0.3, step: 1.0, measure_every: 2.0, duration: 6.0, threads },
+        public: |_: &Config| 0,
+        protocol: |_: &Config, id, _: &mut Rng| Mixer { hash: id as u64, slow },
+        outages: RandomOutages::new(0.2, 3.0),
+        attack: Memory(0),
+        application: Users(vec![]),
+        measure: Everything,
+    })
+}
+#[test]
+fn the_number_of_threads_changes_nothing() {
+    for nodes in [3, 300, 2000] {
+        let expected = mixed(nodes, 1, false);
+        for threads in [2, 3, 7, 16, 64] {
+            assert!(mixed(nodes, threads, false) == expected, "{nodes} nodes, {threads} threads");
+        }
+    }
+}
+#[test]
+fn slow_and_fast_nodes_change_nothing() {
+    let expected = mixed(1500, 1, false);
+    for _ in 0..5 { assert!(mixed(1500, 8, true) == expected); }
+}
+
+/// In every step all nodes ask node 0, which only answers the first one. The first one of the
+/// second round is counted too.
+struct Race { asked: Vec<NodeId>, first: Vec<NodeId> }
+impl Protocol for Race {
+    type Message = ();
+    type Metrics = ();
+    type Public = ();
+    fn describe(_: &()) -> (&'static str, u64) { ("ask", 1) }
+    async fn step(node: &Node<'_, Self>) {
+        node.request(0, ()).await;
+        node.request(0, ()).await;
+    }
+    async fn receive(node: &Node<'_, Self>, from: NodeId, _: ()) -> Option<()> {
+        let nodes = node.nodes();
+        let mut state = node.state();
+        if state.asked.len().is_multiple_of(nodes) { state.first.push(from); }
+        state.asked.push(from);
+        Some(())
+    }
+}
+#[derive(Clone)]
+struct ReadFirst;
+impl<A, U> Measure<Race, A, U> for ReadFirst {
+    type Result = Vec<NodeId>;
+    fn measure(&mut self, net: &Network<Race>, _: &mut [()], _: &A, _: &U) -> Vec<NodeId> { net.state(0).first.clone() }
+}
+#[derive(Clone)]
+struct Honest;
+impl Attack<Race> for Honest {
+    async fn step(attacker: &Attacker<'_, Race, Self>) { Race::step(&attacker.node).await }
+}
+#[test]
+fn no_node_is_favored() {
+    let measurements = run(&Experiment {
+        config: Config { seed: 3, nodes: 10, attackers: 0.3, step: 1.0, measure_every: 5000.0, duration: 5000.0, threads: 1 },
+        public: |_: &Config| (),
+        protocol: |_: &Config, _, _: &mut Rng| Race { asked: vec![], first: vec![] },
+        outages: Never, attack: Honest, application: Never, measure: ReadFirst,
+    });
+    let first = &measurements[0].result;
+    assert_eq!(first.len(), 10_000);
+    for id in 0..10 {
+        let wins = first.iter().filter(|&&f| f == id).count();
+        assert!((850..1150).contains(&wins), "node {id} was first {wins} times");
+    }
+    let twice = first.chunks(2).filter(|f| f[0] == f[1]).count();
+    assert!((400..600).contains(&twice), "the same node was first in both rounds {twice} times");
+}
+
+struct Fails;
+impl Protocol for Fails {
+    type Message = ();
+    type Metrics = ();
+    type Public = ();
+    fn describe(_: &()) -> (&'static str, u64) { ("ask", 1) }
+    async fn step(node: &Node<'_, Self>) { node.request((node.id + 1) % node.nodes(), ()).await; }
+    async fn receive(node: &Node<'_, Self>, _: NodeId, _: ()) -> Option<()> {
+        assert!(node.id != 1234, "node 1234 fails");
+        None
+    }
+}
+#[test]
+fn a_panic_ends_the_run_on_all_threads() {
+    let (sender, receiver) = channel();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(|| run(&Experiment {
+            config: Config { seed: 1, nodes: 5000, attackers: 0.0, step: 1.0, measure_every: 1.0, duration: 1.0, threads: 8 },
+            public: |_: &Config| (),
+            protocol: |_: &Config, _, _: &mut Rng| Fails,
+            outages: Never, attack: Silent, application: Never, measure: OnlyTraffic,
+        }));
+        sender.send(result.err().and_then(|panic| panic.downcast_ref::<&str>().map(|m| m.to_string()))).unwrap();
+    });
+    let message = receiver.recv_timeout(Duration::from_secs(20)).expect("the run hangs");
+    assert_eq!(message.as_deref(), Some("node 1234 fails"));
+}
+
+struct Waits;
+impl Protocol for Waits {
+    type Message = ();
+    type Metrics = ();
+    type Public = ();
+    fn describe(_: &()) -> (&'static str, u64) { ("ask", 1) }
+    async fn step(_: &Node<'_, Self>) { std::future::pending().await }
+    async fn receive(_: &Node<'_, Self>, _: NodeId, _: ()) -> Option<()> { None }
+}
+#[test]
+#[should_panic(expected = "waits for something")]
+fn waiting_for_anything_but_an_answer_fails() {
+    run(&Experiment {
+        config: Config { seed: 1, nodes: 2, attackers: 0.0, step: 1.0, measure_every: 1.0, duration: 1.0, threads: 1 },
+        public: |_: &Config| (),
+        protocol: |_: &Config, _, _: &mut Rng| Waits,
+        outages: Never, attack: Silent, application: Never, measure: OnlyTraffic,
+    });
+}

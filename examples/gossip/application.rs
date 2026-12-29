@@ -16,7 +16,7 @@ impl Application<Gossip> for Publish {
             let item = Item(self.times.len());
             self.times.push(net.now());
             let author = net.pick();
-            Gossip::store(&mut net.node(author), item);
+            net.call(author, |node| async move { Gossip::store(&node, item) });
         }
     }
 }

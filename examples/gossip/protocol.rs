@@ -23,13 +23,13 @@ impl Gossip {
         let view = (0..nodes).filter(|&other| other != id).collect();
         Gossip { view, fanout, seen: HashSet::new(), to_forward: vec![] }
     }
-    pub fn store(node: &mut Node<Self>, item: Item) -> bool {  // returns whether the item is new
+    pub fn store(node: &Node<'_, Self>, item: Item) -> bool {  // returns whether the item is new
         let now = node.now();
         let new = node.state().seen.insert(item.0);
         if new { node.state().to_forward.push((item, now)); }
         new
     }
-    fn choose_peers(node: &mut Node<Self>) -> Vec<NodeId> {  // the beacon decides, new peers in every step
+    fn choose_peers(node: &Node<'_, Self>) -> Vec<NodeId> {  // the beacon decides, new peers in every step
         let mut random = Rng::new(node.public().value, "peers", &[node.id as u64, node.now() as u64]);
         let mut view = node.state().view.clone();
         (0..node.state().fanout).map(|_| view.swap_remove(random.below(view.len()))).collect()
@@ -50,14 +50,14 @@ impl Protocol for Gossip {
         }
     }
 
-    fn receive(node: &mut Node<Self>, _from: NodeId, item: Item) -> Option<Item> {
+    async fn receive(node: &Node<'_, Self>, _from: NodeId, item: Item) -> Option<Item> {
         let new = Gossip::store(node, item);
         node.metrics().received += 1;
         if !new { node.metrics().duplicates += 1; }
         None                                             // no answer
     }
 
-    fn step(node: &mut Node<Self>) {
+    async fn step(node: &Node<'_, Self>) {
         let now = node.now();
         let peers = Gossip::choose_peers(node);
         for (item, received) in std::mem::take(&mut node.state().to_forward) {
@@ -66,7 +66,7 @@ impl Protocol for Gossip {
                 continue;
             }
             for &peer in &peers {
-                node.request(peer, item);
+                node.send(peer, item);
             }
         }
     }

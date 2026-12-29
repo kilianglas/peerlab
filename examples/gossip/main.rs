@@ -19,6 +19,7 @@ fn main() {
         step: 1.0,              // the length of a step, in seconds
         measure_every: 60.0,    // the measurement period, a whole number of steps
         duration: 600.0,        // the length of the run
+        threads: 1,             // more threads make large networks faster
     };
 
     let experiment = Experiment {

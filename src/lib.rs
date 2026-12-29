@@ -1,45 +1,60 @@
 //! Simulates a peer-to-peer protocol from the code of one node.
-use std::any::Any;
+mod engine;
+
+use engine::{own, run_tasks, Engine, Job, Start, Task};
 use std::collections::BTreeMap;
-use std::marker::PhantomData;
-use std::ops::Range;
+use std::future::Future;
+use std::ops::{Deref, DerefMut, Range};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub type NodeId = usize;
 const MAX_NESTED: usize = 100;
 
 /// The state of one node, and what it does.
-pub trait Protocol: Sized {
+pub trait Protocol: Sized + Send + Sync + 'static {
     /// Requests and answers.
-    type Message;
+    type Message: Send + Sync + 'static;
     /// What each node counts for the measurements. Outages don't change it.
-    type Metrics: Default;
+    type Metrics: Default + Send + Sync;
     /// What all nodes know without messages, such as a random beacon. Nodes can only read it.
-    type Public;
+    type Public: Send + Sync;
     /// Name of the message type and its bytes on the wire.
     fn describe(message: &Self::Message) -> (&'static str, u64);
     /// Runs once before the first `start` and at the beginning of each later step.
     fn update_public(_public: &mut Self::Public, _now: f64, _rng: &mut Rng) {}
     /// Runs when the node comes online: before the first step, and after each outage.
-    fn start(_node: &mut Node<Self>) {}
+    fn start(_node: &Node<'_, Self>) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     /// Runs once per step while the node is online.
-    fn step(node: &mut Node<Self>);
+    fn step(node: &Node<'_, Self>) -> impl Future<Output = ()> + Send;
     /// Returns the answer, or `None` to stay silent.
-    fn receive(node: &mut Node<Self>, from: NodeId, message: Self::Message) -> Option<Self::Message>;
+    fn receive(
+        node: &Node<'_, Self>,
+        from: NodeId,
+        message: Self::Message,
+    ) -> impl Future<Output = Option<Self::Message>> + Send;
     /// Runs right before the node goes offline. It can still send messages.
-    fn stop(_node: &mut Node<Self>) {}
+    fn stop(_node: &Node<'_, Self>) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 /// All attackers together: the fields are their shared memory.
-pub trait Attack<P: Protocol>: Clone + 'static {
+pub trait Attack<P: Protocol>: Clone + Send + Sync + 'static {
     /// Runs once for each attacker before the first step.
-    fn start(_attacker: &mut Attacker<P, Self>) {}
-    fn step(_attacker: &mut Attacker<P, Self>) {}
+    fn start(_attacker: &Attacker<'_, P, Self>) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+    fn step(_attacker: &Attacker<'_, P, Self>) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     fn receive(
-        _attacker: &mut Attacker<P, Self>,
+        _attacker: &Attacker<'_, P, Self>,
         _from: NodeId,
         _message: P::Message,
-    ) -> Option<P::Message> {
-        None
+    ) -> impl Future<Output = Option<P::Message>> + Send {
+        async { None }
     }
 }
 
@@ -140,6 +155,8 @@ pub struct Config {
     pub step: f64,
     pub measure_every: f64,
     pub duration: f64,
+    /// How many threads one run uses. The result is the same for every number.
+    pub threads: usize,
 }
 impl Config {
     pub fn all_nodes(&self) -> Range<NodeId> {
@@ -251,31 +268,27 @@ impl Rng {
     }
 }
 
-fn shuffled(n: usize, rng: &mut Rng) -> Vec<NodeId> {
-    let mut nodes: Vec<NodeId> = (0..n).collect();
-    (1..n).rev().for_each(|i| nodes.swap(i, rng.below(i + 1)));
-    nodes
-}
-
 /// The whole network, as applications, measurements and rules see it.
 pub struct Network<P: Protocol> {
     config: Config,
     public: P::Public,
-    nodes: Vec<P>,
+    nodes: Vec<Slot<P>>,
     online: Vec<bool>,
-    shared: Box<dyn Any>,
-    attack_step: fn(Node<P>),
-    #[allow(clippy::type_complexity)]
-    attack_receive: fn(Node<P>, NodeId, P::Message) -> Option<P::Message>,
+    attack: Arc<dyn AnyAttack<P>>,
+    engine: Engine<P::Message>,
+    order_seed: u64,
     steps: u64,
-    cause: Cause,
-    nested: usize,
-    rngs: Vec<Rng>,
     use_rng: Rng,
-    metrics: Vec<P::Metrics>,
-    traffic: Vec<Vec<(Kind, Count)>>,
     online_seconds: f64,
     conditions: u64,
+}
+
+/// What belongs to one node. The locks are always free: only one thread runs a node at a time.
+struct Slot<P: Protocol> {
+    state: RwLock<P>,
+    metrics: RwLock<P::Metrics>,
+    rng: RwLock<Rng>,
+    traffic: RwLock<Vec<(Kind, Count)>>,
 }
 
 impl<P: Protocol> Network<P> {
@@ -291,8 +304,8 @@ impl<P: Protocol> Network<P> {
     pub fn public(&self) -> &P::Public {
         &self.public
     }
-    pub fn state(&self, id: NodeId) -> &P {
-        &self.nodes[id]
+    pub fn state(&self, id: NodeId) -> impl Deref<Target = P> + '_ {
+        self.nodes[id].state.try_read().expect("nothing changes the state now")
     }
     pub fn is_online(&self, id: NodeId) -> bool {
         self.online[id]
@@ -303,10 +316,39 @@ impl<P: Protocol> Network<P> {
     pub fn honest_online(&self) -> Vec<NodeId> {
         self.config.honest_nodes().filter(|&i| self.online[i]).collect()
     }
-    /// Acts as the user of a node.
-    pub fn node(&mut self, id: NodeId) -> Node<'_, P> {
-        assert!(self.online[id], "node {id} is offline");
-        self.act_as(id, Cause::Application)
+    /// Acts as the user of an online node, and returns what `action` returns.
+    pub fn call<'a, R: Send + 'a, F: Future<Output = R> + Send + 'a>(
+        &'a mut self,
+        id: NodeId,
+        action: impl FnOnce(Node<'a, P>) -> F + Send,
+    ) -> R {
+        self.call_all([(id, action)], |node, action| action(node)).remove(0)
+    }
+    /// Runs `action` for all entries at the same time. The results have the same order.
+    pub fn call_all<'a, T: Send, R: Send + 'a, F: Future<Output = R> + Send + 'a>(
+        &'a mut self,
+        calls: impl IntoIterator<Item = (NodeId, T)>,
+        action: impl Fn(Node<'a, P>, T) -> F + Sync,
+    ) -> Vec<R> {
+        let (ids, inputs): (Vec<_>, Vec<_>) =
+            calls.into_iter().map(|(id, input)| (id, Mutex::new(Some(input)))).unzip();
+        for &id in &ids {
+            assert!(self.online[id], "node {id} is offline");
+        }
+        let results: Arc<Vec<_>> = Arc::new(ids.iter().map(|_| Mutex::new(None)).collect());
+        self.new_order();
+        let starts = ids.into_iter().enumerate().map(|(i, id)| (id, Start::Call(i))).collect();
+        let net = &*self;
+        net.attack.run_tasks(net, starts, &|i, node| {
+            let input = inputs[i].lock().unwrap().take().expect("each call starts once");
+            let (action, results) = (action(node, input), results.clone());
+            Box::pin(async move {
+                let result = action.await;
+                *results[i].lock().unwrap() = Some(result);
+            })
+        });
+        let result = |result: &Mutex<Option<R>>| result.lock().unwrap().take();
+        results.iter().map(|r| result(r).expect("every call has finished")).collect()
     }
     /// How many random events happen in this step.
     pub fn events(&mut self, per_second: f64) -> usize {
@@ -328,31 +370,28 @@ impl<P: Protocol> Network<P> {
     /// What the whole network sent in this measurement period.
     pub fn traffic(&self) -> Traffic {
         let mut traffic = Traffic { online_seconds: self.online_seconds, ..Traffic::default() };
-        for (kind, count) in self.traffic.iter().flatten() {
-            let total = traffic.counts.entry(*kind).or_default();
-            total.messages += count.messages;
-            total.bytes += count.bytes;
+        for node in &self.nodes {
+            for (kind, count) in node.traffic.try_read().expect("no node runs now").iter() {
+                let total = traffic.counts.entry(*kind).or_default();
+                total.messages += count.messages;
+                total.bytes += count.bytes;
+            }
         }
         traffic
     }
     /// What one node sent in this measurement period.
-    pub fn traffic_of(&self, id: NodeId) -> &[(Kind, Count)] {
-        &self.traffic[id]
+    pub fn traffic_of(&self, id: NodeId) -> Vec<(Kind, Count)> {
+        self.nodes[id].traffic.try_read().expect("no node runs now").clone()
     }
-    fn act_as(&mut self, id: NodeId, cause: Cause) -> Node<'_, P> {
-        self.cause = cause;
-        Node { id, net: self }
+    /// Runs `step`, `start` or `stop` of some nodes at the same time.
+    fn run_nodes(&mut self, ids: impl IntoIterator<Item = NodeId>, what: Run) {
+        self.new_order();
+        let starts = ids.into_iter().map(|id| (id, Start::Run(what))).collect();
+        self.attack.run_tasks(self, starts, &|_, _| unreachable!("there are no calls"));
     }
-    fn count(&mut self, sender: NodeId, message: &P::Message) {
-        let (message, bytes) = P::describe(message);
-        let kind = Kind { message, cause: self.cause, from_attacker: self.is_attacker(sender) };
-        let counts = &mut self.traffic[sender];
-        let i = counts.iter().position(|(k, _)| *k == kind).unwrap_or_else(|| {
-            counts.push((kind, Count::default()));
-            counts.len() - 1
-        });
-        counts[i].1.messages += 1;
-        counts[i].1.bytes += bytes;
+    /// Gives the nodes a new random order for the messages that arrive at the same time.
+    fn new_order(&mut self) {
+        self.order_seed = mix(self.order_seed.wrapping_add(1));
     }
     fn note(&mut self, values: [usize; 3]) {
         self.conditions =
@@ -360,25 +399,40 @@ impl<P: Protocol> Network<P> {
     }
 }
 
-/// One node while it runs: all that a protocol can see and do. It reaches its own state with `state`, and others only with `request`.
+#[derive(Clone, Copy)]
+enum Run {
+    Start,
+    Step,
+    Stop,
+}
+
+/// One node while it runs: all that a protocol can see and do.
+/// It reaches its own state with `state`, and others only with messages.
 pub struct Node<'a, P: Protocol> {
     pub id: NodeId,
-    net: &'a mut Network<P>,
+    net: &'a Network<P>,
+    cause: Cause,
+    nested: usize,
+    task: usize,
 }
 
 impl<P: Protocol> Node<'_, P> {
-    pub fn state(&mut self) -> &mut P {
-        &mut self.net.nodes[self.id]
+    fn slot(&self) -> &Slot<P> {
+        &self.net.nodes[self.id]
+    }
+    /// The node's own state. It can't be held during a request, because it may change meanwhile.
+    pub fn state(&self) -> impl DerefMut<Target = P> + '_ {
+        self.slot().state.try_write().unwrap_or_else(|_| panic!("the node already uses its state"))
     }
     pub fn public(&self) -> &P::Public {
         &self.net.public
     }
     /// What this node counts for the measurements.
-    pub fn metrics(&mut self) -> &mut P::Metrics {
-        &mut self.net.metrics[self.id]
+    pub fn metrics(&self) -> impl DerefMut<Target = P::Metrics> + '_ {
+        self.slot().metrics.try_write().unwrap_or_else(|_| panic!("the node already uses its metrics"))
     }
-    pub fn rng(&mut self) -> &mut Rng {
-        &mut self.net.rngs[self.id]
+    pub fn rng(&self) -> impl DerefMut<Target = Rng> + '_ {
+        self.slot().rng.try_write().unwrap_or_else(|_| panic!("the node already uses its random numbers"))
     }
     pub fn now(&self) -> f64 {
         self.net.now()
@@ -386,42 +440,121 @@ impl<P: Protocol> Node<'_, P> {
     pub fn nodes(&self) -> usize {
         self.net.nodes()
     }
-    /// Sends a message and returns the answer. Others may send to this node meanwhile.
-    pub fn request(&mut self, to: NodeId, message: P::Message) -> Option<P::Message> {
-        let (from, net) = (self.id, &mut *self.net);
-        net.count(from, &message);
-        if !net.online[to] {
-            return None;
-        }
-        assert!(net.nested < MAX_NESTED, "more than {MAX_NESTED} nested requests");
-        net.nested += 1;
-        let answer = if net.is_attacker(to) {
-            (net.attack_receive)(Node { id: to, net }, from, message)
-        } else {
-            P::receive(&mut Node { id: to, net }, from, message)
-        };
-        self.net.nested -= 1;
-        if let Some(answer) = &answer {
-            self.net.count(to, answer);
-        }
-        answer
+    /// Sends a message and waits for the answer. The node may receive messages meanwhile.
+    pub async fn request(&self, to: NodeId, message: P::Message) -> Option<P::Message> {
+        let request = self.post(to, message, true)?;
+        self.answer_to(request).await
+    }
+    /// Sends all messages at the same time and waits for all answers. They have the same order.
+    pub async fn request_all(
+        &self,
+        messages: impl IntoIterator<Item = (NodeId, P::Message)>,
+    ) -> Vec<Option<P::Message>> {
+        let sent = messages.into_iter().map(|(to, message)| self.post(to, message, true)).collect();
+        self.answers(sent).await
+    }
+    /// Sends a message without waiting. The answer of `receive`, if any, is dropped.
+    pub fn send(&self, to: NodeId, message: P::Message) {
+        self.post(to, message, false);
+    }
+    fn post(&self, to: NodeId, message: P::Message, wait: bool) -> Option<u64> {
+        self.count(&message);
+        assert!(self.nested < MAX_NESTED, "more than {MAX_NESTED} nested requests");
+        self.net.online[to].then(|| self.deliver(to, message, wait))
+    }
+    fn count(&self, message: &P::Message) {
+        let (message, bytes) = P::describe(message);
+        let from_attacker = self.net.is_attacker(self.id);
+        let kind = Kind { message, cause: self.cause, from_attacker };
+        let mut counts = own(&self.slot().traffic);
+        let i = counts.iter().position(|(k, _)| *k == kind).unwrap_or_else(|| {
+            counts.push((kind, Count::default()));
+            counts.len() - 1
+        });
+        counts[i].1.messages += 1;
+        counts[i].1.bytes += bytes;
     }
 }
 
 /// A node that attacks. It has what `node` has, and knows more.
 pub struct Attacker<'a, P: Protocol, A> {
     pub node: Node<'a, P>,
-    attack: PhantomData<A>,
+    all: &'a Attackers<A>,
 }
 
 impl<P: Protocol, A: Attack<P>> Attacker<'_, P, A> {
-    /// The memory of all attackers.
-    pub fn shared(&mut self) -> &mut A {
-        self.node.net.shared.downcast_mut().expect("run stores a value of this type")
+    /// The memory of all attackers, as it was when this round began.
+    pub fn shared(&self) -> impl Deref<Target = A> + '_ {
+        self.all.shared.try_read().expect("nothing changes the shared memory during a round")
+    }
+    /// Changes the shared memory. All attackers see the change in the next round.
+    pub fn change_shared(&self, change: impl FnOnce(&mut A) + Send + 'static) {
+        self.all.changes[self.node.group()].lock().unwrap().push(Box::new(change));
     }
     /// Tells which nodes attack.
     pub fn config(&self) -> &Config {
         &self.node.net.config
+    }
+}
+
+type Change<A> = Box<dyn FnOnce(&mut A) + Send>;
+
+struct Attackers<A> {
+    shared: RwLock<A>,
+    /// The changes of this round, for each group of nodes in the engine.
+    changes: Vec<Mutex<Vec<Change<A>>>>,
+}
+
+/// `Attackers` without its type, so that `Network` doesn't need to name the attack.
+trait AnyAttack<P: Protocol>: Send + Sync {
+    /// See `engine::run_tasks`.
+    fn run_tasks<'a>(
+        &'a self,
+        net: &'a Network<P>,
+        starts: Vec<(NodeId, Start)>,
+        call: &(dyn Fn(usize, Node<'a, P>) -> Task<'a> + Sync),
+    );
+    /// Makes the changes to the shared memory, in an order that doesn't depend on the threads.
+    fn end_round(&self);
+}
+impl<P: Protocol, A: Attack<P>> AnyAttack<P> for Attackers<A> {
+    fn run_tasks<'a>(
+        &'a self,
+        net: &'a Network<P>,
+        starts: Vec<(NodeId, Start)>,
+        call: &(dyn Fn(usize, Node<'a, P>) -> Task<'a> + Sync),
+    ) {
+        run_tasks(net, starts, call, |node, job| async move {
+            match job {
+                Job::Call(action) => action.await,
+                Job::Run(run) if net.is_attacker(node.id) => {
+                    let attacker = Attacker { node, all: self };
+                    match run {
+                        Run::Start => A::start(&attacker).await,
+                        Run::Step => A::step(&attacker).await,
+                        Run::Stop => {}
+                    }
+                }
+                Job::Run(Run::Start) => P::start(&node).await,
+                Job::Run(Run::Step) => P::step(&node).await,
+                Job::Run(Run::Stop) => P::stop(&node).await,
+                Job::Receive(from, message) if net.is_attacker(node.id) => {
+                    let attacker = Attacker { node, all: self };
+                    let answer = A::receive(&attacker, from.node, message).await;
+                    attacker.node.answer(from, answer);
+                }
+                Job::Receive(from, message) => {
+                    let answer = P::receive(&node, from.node, message).await;
+                    node.answer(from, answer);
+                }
+            }
+        });
+    }
+    fn end_round(&self) {
+        let mut shared = self.shared.try_write().expect("no attacker runs between rounds");
+        for changes in &self.changes {
+            changes.lock().unwrap().drain(..).for_each(|change| change(&mut shared));
+        }
     }
 }
 
@@ -452,33 +585,32 @@ pub fn run<
     let public_rng = |step| Rng::new(seed, "public", &[step]);
     let mut public = (experiment.public)(s);
     P::update_public(&mut public, 0.0, &mut public_rng(0));
+    assert!(s.threads > 0, "a run needs at least one thread");
+    let engine = Engine::new(n, s.threads);
+    let changes = (0..engine.groups()).map(|_| Mutex::default()).collect();
+    let attack = Arc::new(Attackers { shared: RwLock::new(attack), changes });
+    let slot = |i| Slot {
+        state: RwLock::new((experiment.protocol)(s, i, &mut each("new node")(i))),
+        metrics: RwLock::default(),
+        rng: RwLock::new(each("node")(i)),
+        traffic: RwLock::default(),
+    };
     let mut net = Network {
         config: s.clone(),
         public,
-        nodes: (0..n).map(|i| (experiment.protocol)(s, i, &mut each("new node")(i))).collect(),
+        nodes: (0..n).map(slot).collect(),
         online: vec![true; n],
-        shared: Box::new(attack),
-        attack_step: |node| A::step(&mut Attacker { node, attack: PhantomData }),
-        attack_receive: |node, from, message| {
-            A::receive(&mut Attacker { node, attack: PhantomData }, from, message)
-        },
+        attack: attack.clone(),
+        engine,
+        order_seed: Rng::new(seed, "order", &[]).next(),
         steps: 0,
-        cause: Cause::Upkeep,
-        nested: 0,
-        rngs: (0..n).map(each("node")).collect(),
         use_rng: Rng::new(seed, "experiment", &[]),
-        metrics: (0..n).map(|_| P::Metrics::default()).collect(),
-        traffic: vec![vec![]; n],
         online_seconds: 0.0,
         conditions: 0,
     };
     net.note([0, s.attacker_nodes().len(), 0]);
-    for id in s.attacker_nodes() {
-        A::start(&mut Attacker { node: net.act_as(id, Cause::Attack), attack: PhantomData });
-    }
-    for id in shuffled(s.honest_nodes().len(), &mut Rng::new(seed, "start", &[])) {
-        P::start(&mut net.act_as(id, Cause::Upkeep));
-    }
+    net.run_nodes(s.attacker_nodes(), Run::Start);
+    net.run_nodes(s.honest_nodes(), Run::Start);
     let mut measurements = vec![];
     for step in 0..period * periods {
         net.steps = step;
@@ -486,44 +618,39 @@ pub fn run<
             let now = net.now();
             P::update_public(&mut net.public, now, &mut public_rng(step));
         }
+        let (mut leave, mut back) = (vec![], vec![]);
+        let mut online = net.online.clone();
         for switch in outages.step(&net, &mut Rng::new(seed, "outages", &[step])) {
             let (id, on) = match switch {
                 Switch::Off(id) => (id, false),
                 Switch::On(id) => (id, true),
             };
             // Attackers stay online. One that wants to look offline stays silent.
-            if net.is_attacker(id) || net.online[id] == on {
+            if net.is_attacker(id) || online[id] == on {
                 continue;
             }
             net.note([1, id, on as usize]);
-            if !on {
-                P::stop(&mut net.act_as(id, Cause::Upkeep));
-            }
-            net.online[id] = on;
-            if on {
-                P::start(&mut net.act_as(id, Cause::Upkeep));
-            }
+            online[id] = on;
+            if on { back.push(id) } else { leave.push(id) }
         }
-        for id in shuffled(n, &mut Rng::new(seed, "order", &[step])) {
-            if !net.online[id] {
-                continue;
-            }
-            if net.is_attacker(id) {
-                (net.attack_step)(net.act_as(id, Cause::Attack));
-            } else {
-                net.online_seconds += s.step;
-                P::step(&mut net.act_as(id, Cause::Upkeep));
-            }
-        }
+        net.run_nodes(leave, Run::Stop);
+        net.online = online;
+        net.run_nodes(back, Run::Start);
+        let ids: Vec<_> = (0..n).filter(|&id| net.online[id]).collect();
+        net.online_seconds += net.honest_online().len() as f64 * s.step;
+        net.run_nodes(ids, Run::Step);
         application.use_network(&mut net);
         if (step + 1) % period == 0 {
-            let mut metrics = std::mem::take(&mut net.metrics);
-            let attack = net.shared.downcast_ref::<A>().expect("run stores a value of this type");
-            let result = measure.measure(&net, &mut metrics, attack, &application);
-            net.metrics = metrics;
+            let mut metrics: Vec<_> =
+                net.nodes.iter_mut().map(|n| std::mem::take(n.metrics.get_mut().unwrap())).collect();
+            let shared = attack.shared.read().unwrap();
+            let result = measure.measure(&net, &mut metrics, &shared, &application);
+            for (node, metrics) in net.nodes.iter_mut().zip(metrics) {
+                *node.metrics.get_mut().unwrap() = metrics;
+                node.traffic.get_mut().unwrap().clear();
+            }
             let conditions = std::mem::take(&mut net.conditions);
             measurements.push(Measurement { end: (step + 1) as f64 * s.step, conditions, result });
-            net.traffic.iter_mut().for_each(Vec::clear);
             net.online_seconds = 0.0;
         }
     }
