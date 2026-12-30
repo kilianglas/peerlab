@@ -4,7 +4,7 @@ use crate::protocol::{Contact, Key};
 use peerlab::*;
 
 /// All nodes, sorted by key.
-pub struct AllNodes(Vec<Contact>);
+pub struct AllNodes(pub Vec<Contact>);
 
 impl AllNodes {
     pub fn new(config: &Config) -> Self {
@@ -21,21 +21,22 @@ impl AllNodes {
     }
     /// Bucket `i` gets up to `k` random nodes whose keys share exactly the first `i` bits with `key`.
     pub fn buckets(&self, key: Key, k: usize, rng: &mut Rng) -> Vec<Vec<Contact>> {
-        (0..Key::BITS).map(|shared| {
-            let bit = 1 << (Key::BITS - 1 - shared);
-            let first = (key ^ bit) & !(bit - 1);        // the smallest key of this bucket
-            let last = first | (bit - 1);
-            let from = self.0.partition_point(|c| c.key < first);
-            let to = self.0.partition_point(|c| c.key <= last);
-            pick(&self.0[from..to], k, rng)
-        }).collect()
+        let (mut buckets, mut same) = (vec![], &self.0[..]);  // `same` shares the first bits with `key`
+        for bit in (0..Key::BITS).rev() {
+            if same.len() == 1 { break; }                // only the node itself is left
+            let (zeros, ones) = same.split_at(same.partition_point(|c| c.key >> bit & 1 == 0));
+            let (inside, outside) = if key >> bit & 1 == 0 { (zeros, ones) } else { (ones, zeros) };
+            buckets.push(pick(outside, k, rng));
+            same = inside;
+        }
+        buckets
     }
 }
 
 /// `count` random contacts, or all if there aren't more.
 fn pick(contacts: &[Contact], count: usize, rng: &mut Rng) -> Vec<Contact> {
     if contacts.len() <= count { return contacts.to_vec(); }
-    let mut picked: Vec<Contact> = vec![];
+    let mut picked: Vec<Contact> = Vec::with_capacity(count);
     while picked.len() < count {
         let contact = contacts[rng.below(contacts.len())];
         if !picked.contains(&contact) { picked.push(contact); }

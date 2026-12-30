@@ -10,7 +10,7 @@ Run the [gossip example](examples/gossip/):
 cargo run --release --example gossip
 ```
 
-The [Kademlia example](examples/kademlia/) looks up keys while a share of the nodes attacks. Attackers answer only with other attackers, and the routing tables never change. The number of nodes and the shares of attackers can be set:
+The [Kademlia example](examples/kademlia/) looks up keys while a share of the nodes attacks. Attackers answer only with attackers, and the routing tables never change. The number of nodes and the shares of attackers can be set:
 
 ```sh
 cargo run --release --example kademlia -- 1000 0 0.1 0.3
