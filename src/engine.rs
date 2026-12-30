@@ -136,7 +136,7 @@ impl<P: Protocol> Node<'_, P> {
     /// for every receiver and round, so no node is favored.
     fn deliver(&self, to: NodeId, task: u32, what: What<P::Message>) -> u32 {
         let mut port = self.port();
-        port.counter = port.counter.wrapping_add(1);
+        port.counter = port.counter.checked_add(1).expect("too many messages at once");
         let receiver = mix(mix(self.net.order_seed ^ port.round) ^ to as u64);
         let event = Event {
             order: mix(receiver ^ self.id as u64),
@@ -220,7 +220,11 @@ pub(crate) fn run_tasks<'a, P, F, S>(
         task,
         groups: (0..net.engine.groups()).map(empty).collect(),
     };
+    for port in &net.engine.ports {
+        own(port).counter = 0;
+    }
     let mut events = starts.len();
+    assert!(events < u32::MAX as usize, "too many calls at once");
     let size = net.engine.group_size;
     for (i, (to, start)) in starts.into_iter().enumerate() {
         let event = Event {
@@ -251,7 +255,7 @@ pub(crate) fn run_tasks<'a, P, F, S>(
         net.attack.end_round();
         round += 1;
     }
-    let unfinished = |group: &Mutex<Tasks<F>>| group.lock().unwrap().blocks.iter().flatten().any(Option::is_some);
+    let unfinished = |group: &Mutex<Tasks<F>>| group.lock().unwrap().unfinished();
     assert!(!phase.groups.iter().any(unfinished), "a node waits for something that is no request");
 }
 
@@ -326,6 +330,9 @@ where
 }
 
 impl<F> Tasks<F> {
+    fn unfinished(&self) -> bool {
+        self.free.len() < self.blocks.len() * BLOCK
+    }
     fn place(&mut self, i: u32) -> Pin<&mut Option<F>> {
         let place = &mut self.blocks[i as usize / BLOCK][i as usize % BLOCK];
         // SAFETY: a block is never moved or resized, and only this function gives access to a task.
@@ -333,9 +340,10 @@ impl<F> Tasks<F> {
     }
     fn add(&mut self, task: impl FnOnce(u32) -> F) -> u32 {
         if self.free.is_empty() {
-            let start = (self.blocks.len() * BLOCK) as u32;
+            let start = self.blocks.len() * BLOCK;
+            let end = u32::try_from(start + BLOCK).expect("too many tasks at once");
             self.blocks.push((0..BLOCK).map(|_| None).collect());
-            self.free.extend((start..start + BLOCK as u32).rev());
+            self.free.extend((start as u32..end).rev());
         }
         let i = self.free.pop().expect("a new block has free places");
         self.place(i).set(Some(task(i)));

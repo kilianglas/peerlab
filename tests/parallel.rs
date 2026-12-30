@@ -197,6 +197,7 @@ impl Protocol for Fails {
     fn describe(_: &()) -> (&'static str, u64) { ("ask", 1) }
     async fn step(node: &Node<'_, Self>) { node.request((node.id + 1) % node.nodes(), ()).await; }
     async fn receive(node: &Node<'_, Self>, _: NodeId, _: ()) -> Option<()> {
+        let _state = node.state();
         assert!(node.id != 1234, "node 1234 fails");
         None
     }
@@ -341,3 +342,106 @@ fn a_node_switches_once_per_step() {
         outages: SwitchTwice, attack: Silent, application: Never, measure: OnlyTraffic,
     });
 }
+
+/// Node 0 ends its step without waiting for node 1. Its next task then gets the same place.
+struct Leaver { answer: Option<u64> }
+impl Protocol for Leaver {
+    type Message = u64;
+    type Metrics = ();
+    type Public = ();
+    fn describe(_: &u64) -> (&'static str, u64) { ("number", 1) }
+    async fn step(node: &Node<'_, Self>) {
+        if node.id == 0 {
+            let mut slow = std::pin::pin!(node.request(1, 1));
+            std::future::poll_fn(|context| {
+                assert!(slow.as_mut().poll(context).is_pending());
+                std::task::Poll::Ready(())
+            }).await;
+        }
+        if node.id == 2 {
+            let answer = node.request(0, 99).await;
+            node.state().answer = answer;
+        }
+    }
+    async fn receive(node: &Node<'_, Self>, _: NodeId, hops: u64) -> Option<u64> {
+        if hops == 99 { return node.request(3, 5).await; }
+        if hops > 0 { node.request(4, hops - 1).await; }
+        Some(10 * node.id as u64 + hops)
+    }
+}
+#[derive(Clone)]
+struct ReadAnswer;
+impl<A, U> Measure<Leaver, A, U> for ReadAnswer {
+    type Result = Option<u64>;
+    fn measure(&mut self, net: &Network<Leaver>, _: &mut [()], _: &A, _: &U) -> Option<u64> { net.state(2).answer }
+}
+#[test]
+fn a_late_answer_does_not_reach_a_new_task() {
+    let answers = run(&Experiment {
+        config: Config { seed: 1, nodes: 5, attackers: 0.0, step: 1.0, measure_every: 1.0, duration: 1.0, threads: 1 },
+        public: |_: &Config| (),
+        protocol: |_: &Config, _, _: &mut Rng| Leaver { answer: None },
+        outages: Never, attack: Silent, application: Never, measure: ReadAnswer,
+    });
+    assert_eq!(answers[0].result, Some(35));
+}
+
+/// Compiles only if the value isn't `Send`, so tasks can't hold it across an `.await`.
+trait NotSend<Unclear> { fn is_not_send(&self) {} }
+impl<T> NotSend<()> for T {}
+impl<T: Send> NotSend<u8> for T {}
+
+/// Adds one to each number.
+struct Echo;
+impl Protocol for Echo {
+    type Message = u64;
+    type Metrics = ();
+    type Public = ();
+    fn describe(_: &u64) -> (&'static str, u64) { ("number", 1) }
+    async fn step(node: &Node<'_, Self>) {
+        NotSend::is_not_send(&node.state());
+        NotSend::is_not_send(&node.metrics());
+        NotSend::is_not_send(&node.rng());
+    }
+    async fn receive(_: &Node<'_, Self>, _: NodeId, number: u64) -> Option<u64> { Some(number + 1) }
+}
+#[derive(Clone)]
+struct Idle;
+impl Attack<Echo> for Idle {
+    async fn step(attacker: &Attacker<'_, Echo, Self>) { NotSend::is_not_send(&attacker.shared()); }
+}
+#[derive(Clone)]
+struct ManyCalls;
+impl Application<Echo> for ManyCalls {
+    fn use_network(&mut self, net: &mut Network<Echo>) {
+        let answers = net.call_all((0..1000).map(|i| (0, i)), |node, i| async move {
+            let numbers = [i; 8];
+            let last = &numbers[7];              // the task points into itself while it waits
+            let answer = node.request(1, i).await;
+            (*last, answer)
+        });
+        for (i, answer) in (0..).zip(answers) { assert_eq!(answer, (i, Some(i + 1))); }
+    }
+}
+fn echo(outages: impl Outages<Echo>) {
+    run(&Experiment {
+        config: Config { seed: 1, nodes: 3, attackers: 0.3, step: 1.0, measure_every: 1.0, duration: 1.0, threads: 1 },
+        public: |_: &Config| (),
+        protocol: |_: &Config, _, _: &mut Rng| Echo,
+        outages, attack: Idle, application: ManyCalls, measure: OnlyTraffic,
+    });
+}
+#[test]
+fn a_node_can_wait_in_many_tasks() { echo(Never) }
+
+#[derive(Clone)]
+struct SwitchUnknown;
+impl Outages<Echo> for SwitchUnknown {
+    fn step(&mut self, net: &Network<Echo>, _: &mut Rng) -> Vec<Switch> {
+        assert!(net.is_attacker(2) && !net.is_attacker(3));
+        vec![Switch::Off(3)]
+    }
+}
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn outages_of_unknown_nodes_fail() { echo(SwitchUnknown) }

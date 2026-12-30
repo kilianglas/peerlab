@@ -315,7 +315,7 @@ impl<P: Protocol> Network<P> {
         self.online[id]
     }
     pub fn is_attacker(&self, id: NodeId) -> bool {
-        id >= self.first_attacker
+        (self.first_attacker..self.nodes.len()).contains(&id)
     }
     pub fn honest_online(&self) -> Vec<NodeId> {
         self.config.honest_nodes().filter(|&i| self.online[i]).collect()
