@@ -272,25 +272,26 @@ let settings = Settings { fanout: 5, offline: 0.2, attack: "drop items" };
 let measurements = run_to(&experiment, "results/gossip", &settings)?;
 ```
 
-`settings` holds all values that the general config doesn’t have, such as those of the protocol, the outages and the attack. The result of `measure` must implement `Serialize` from `serde`.
+`settings` holds all values that the general config doesn’t have, such as those of the protocol, the outages and the attack. Two runs in the same folder that differ in anything must also differ in config or settings, because otherwise they get the same file name. The result of `measure` must implement `Serialize` from `serde`.
 
 Each run gets one file, such as `seed-1-9f2c41d07be3a856.jsonl`. The second part of the name is a hash of config and settings. The file has one line of JSON per measurement period:
 
 | Field | What it holds |
 | --- | --- |
-| `peerlab`, `commit` | the version of Peerlab, and the git commit of the experiment. `-dirty` marks changes that are not committed. |
+| `peerlab`, `commit` | the version of Peerlab, and the git commit of the experiment. `-dirty` marks changes to tracked files that are not committed. |
 | `config`, `settings` | the values of the run, without `threads` |
-| `end`, `conditions`, `result` | the fields of the `Measurement` |
-| `traffic` | the messages and bytes by type, cause and sender, and the online seconds of all honest nodes together |
+| `period_end`, `conditions`, `result` | the fields of the `Measurement`. `conditions` is text, because many programs round numbers above 2⁵³. They also round larger seeds. |
+| `traffic` | `counts`, a list with `message`, `cause`, `from_attacker`, `messages` and `bytes`, and `online_seconds`, the time online of all honest nodes together |
 
-- **Unfinished runs:** the name ends in `.partial` until the run is complete. Starting the run again replaces such a file.
+- **Unfinished runs:** the name ends in `.partial` until the run is complete. Starting the run again replaces such a file. If the run is still going, `run_to` returns an error of the kind `ResourceBusy`.
 - **Finished runs:** `run_to` never replaces a finished file. It returns an error of the kind `AlreadyExists` before the run starts, so a script can skip runs that it already has. After a change to the code, use a new folder.
-- **Missing values:** JSON has no `NaN` or infinity, so they are saved as `null`.
+- **Git commit:** it is read when the program first saves a run. A program that `cargo run` didn’t start looks in the current folder.
+- **Missing values:** JSON has no `NaN` or infinity, so they are saved as `null`, also in `settings`.
 
 DuckDB can read all files of a folder at once, also when some have more fields than others:
 
 ```sql
-SELECT settings.fanout, "end", avg(result.reached)
+SELECT settings.fanout, period_end, avg(result.reached)
 FROM read_json_auto('results/gossip/*.jsonl', union_by_name = true)
 GROUP BY ALL ORDER BY ALL;
 ```

@@ -68,13 +68,14 @@ fn each_measurement_is_one_line() {
     let lines = lines(&files[0]);
     assert_eq!(lines.len(), 3);
     for ((line, m), expected) in lines.iter().zip(&returned).zip(&expected) {
-        assert_eq!((m.end, m.conditions, m.result.now), (expected.end, expected.conditions, expected.result.now));
+        // As text, because NaN never equals itself.
+        assert_eq!(format!("{m:?}"), format!("{expected:?}"));
         assert_eq!(line["peerlab"], env!("CARGO_PKG_VERSION"));
         assert!(line["commit"].is_null() || line["commit"].as_str().unwrap().len() >= 40);
         let config = json!({ "seed": 7, "nodes": 10, "attackers": 0.2, "step": 1.0, "measure_every": 2.0, "duration": 6.0 });
         assert_eq!(line["config"], config);
         assert_eq!(line["settings"], json!({ "fanout": 5 }));
-        assert_eq!(line["end"], m.end);
+        assert_eq!(line["period_end"], m.end);
         assert_eq!(line["conditions"], format!("{:016x}", m.conditions));
         assert_eq!(line["result"], json!({ "now": m.result.now, "share": null, "list": [1, 2] }));
         // 8 honest nodes ask in 2 steps, and 7 of them get an answer from an honest node.
@@ -133,5 +134,55 @@ impl<A, U> Measure<Ring, A, U> for NoJson {
 }
 #[test]
 fn a_result_that_json_cannot_hold_is_an_error() {
-    assert!(run_to(&ring(1, NoJson), folder("no-json"), &()).is_err());
+    let dir = folder("no-json");
+    assert!(run_to(&ring(1, NoJson), &dir, &BTreeMap::from([((1, 2), 3)])).is_err());
+    assert!(!dir.exists(), "wrong settings create no folder");
+    assert!(run_to(&ring(1, NoJson), &dir, &()).is_err());
+    let files = files(&dir);
+    assert!(files.len() == 1 && files[0].extension().unwrap() == "partial");
+}
+
+#[test]
+fn a_run_that_is_still_going_is_left_alone() {
+    let dir = folder("busy");
+    let failed = std::panic::catch_unwind(|| run_to(&ring(1, Outcomes { fail_at: 4.0 }), &dir, &()));
+    assert!(failed.is_err());
+    let partial = files(&dir).remove(0);
+    let before = fs::read(&partial).unwrap();
+    let other = fs::File::open(&partial).unwrap();
+    other.lock().unwrap();
+    let error = run_to(&ring(1, WORKS), &dir, &()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResourceBusy);
+    assert_eq!(fs::read(&partial).unwrap(), before);
+}
+
+#[test]
+fn a_wrong_config_keeps_the_unfinished_file() {
+    let dir = folder("config");
+    let run = |threads, measure| std::panic::catch_unwind(|| run_to(&ring(threads, measure), &dir, &()));
+    assert!(run(1, Outcomes { fail_at: 4.0 }).is_err());
+    let before = fs::read(&files(&dir)[0]).unwrap();
+    assert!(run(0, WORKS).is_err());
+    assert_eq!(fs::read(&files(&dir)[0]).unwrap(), before);
+}
+
+/// Each attacker sends one message per step.
+#[derive(Clone)]
+struct Shout;
+impl Attack<Ring> for Shout {
+    async fn step(attacker: &Attacker<'_, Ring, Self>) { attacker.node.send(0, 0); }
+}
+#[test]
+fn traffic_has_one_entry_for_each_kind() {
+    let dir = folder("traffic");
+    let ring = ring(1, OnlyTraffic);
+    let Experiment { config, public, protocol, outages, application, measure, .. } = ring;
+    run_to(&Experiment { config, public, protocol, outages, attack: Shout, application, measure }, &dir, &()).unwrap();
+    let line = lines(&files(&dir)[0]).remove(0);
+    assert_eq!(line["traffic"], line["result"]);
+    let kinds: Vec<_> = line["traffic"]["counts"].as_array().unwrap().iter()
+        .map(|c| (c["cause"].as_str().unwrap(), c["from_attacker"].as_bool().unwrap(), c["messages"].as_u64().unwrap()))
+        .collect();
+    // Node 0 also answers the attackers, but nobody waits, so nothing is sent.
+    assert_eq!(kinds, [("upkeep", false, 30), ("attack", true, 4)]);
 }

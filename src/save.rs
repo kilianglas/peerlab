@@ -4,21 +4,22 @@ use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serde_json::{to_value, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
-use std::io::{BufWriter, Error, ErrorKind, Result, Write};
+use std::io::{Error, ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 /// One line of a file. Config and settings repeat, so that each line stands on its own.
 #[derive(serde::Serialize)]
-struct Line<'a> {
+struct Line<'a, R> {
     peerlab: &'static str,
-    commit: &'a Option<String>,
+    commit: Option<&'a str>,
     config: &'a Value,
     settings: &'a Value,
-    end: f64,
+    period_end: f64,
     /// As text, because many programs round numbers above 2^53.
     conditions: String,
-    result: Value,
+    result: &'a R,
     traffic: Traffic,
 }
 
@@ -39,7 +40,11 @@ pub(crate) fn counts<S: Serializer>(counts: &BTreeMap<Kind, Count>, to: S) -> st
 }
 
 /// The commit of the experiment's repository, with `-dirty` after it if tracked files have changed.
-fn commit() -> Option<String> {
+fn commit() -> Option<&'static str> {
+    static COMMIT: OnceLock<Option<String>> = OnceLock::new();
+    COMMIT.get_or_init(read_commit).as_deref()
+}
+fn read_commit() -> Option<String> {
     let mut git = Command::new("git");
     // Cargo sets this for `cargo run`, which can start in any directory.
     if let Some(dir) = std::env::var_os("CARGO_MANIFEST_DIR") {
@@ -76,37 +81,44 @@ pub fn run_to<
     dir: impl AsRef<Path>,
     settings: &impl Serialize,
 ) -> Result<Vec<Measurement<M::Result>>> {
-    let (config, settings) = (to_value(&experiment.config)?, to_value(settings)?);
+    experiment.config.periods();
+    let (mut config, mut settings) = (to_value(&experiment.config)?, to_value(settings)?);
+    // Another crate can make `serde_json` keep the order of the fields, which would change the name.
+    config.sort_all_objects();
+    settings.sort_all_objects();
     let path = path(dir.as_ref(), experiment.config.seed, &config, &settings);
     exists(&path)?;
     fs::create_dir_all(&dir)?;
     let partial = path.with_extension("jsonl.partial");
-    let file = File::options().create(true).append(true).open(&partial)?;
+    let mut file = File::options().create(true).append(true).open(&partial)?;
     file.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => Error::new(ErrorKind::ResourceBusy, format!("{} is being written", partial.display())),
         TryLockError::Error(error) => error,
     })?;
     // Another process may have finished the same run before the lock was free.
-    exists(&path)?;
+    if let Err(error) = exists(&path) {
+        let _ = fs::remove_file(&partial);
+        return Err(error);
+    }
     file.set_len(0)?;
-    let mut file = BufWriter::new(file);
-    let commit = commit();
     let measurements = run_each(experiment, |net, m| {
         let line = Line {
             peerlab: env!("CARGO_PKG_VERSION"),
-            commit: &commit,
+            commit: commit(),
             config: &config,
             settings: &settings,
-            end: m.end,
+            period_end: m.end,
             conditions: format!("{:016x}", m.conditions),
-            result: to_value(&m.result)?,
+            result: &m.result,
             traffic: net.traffic(),
         };
-        serde_json::to_writer(&mut file, &line)?;
-        file.write_all(b"\n")?;
-        file.flush()
+        let mut line = serde_json::to_vec(&line)?;
+        line.push(b'\n');
+        file.write_all(&line)
     })?;
-    file.get_ref().sync_all()?;
-    fs::rename(&partial, &path)?;
+    file.sync_all()?;
+    // Unlike `rename`, this never replaces a file.
+    fs::hard_link(&partial, &path)?;
+    fs::remove_file(&partial)?;
     Ok(measurements)
 }

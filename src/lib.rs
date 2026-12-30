@@ -178,6 +178,16 @@ impl Config {
         assert!((0.0..=1.0).contains(&self.attackers), "attackers is a share between 0 and 1");
         self.nodes - (self.nodes as f64 * self.attackers).round() as usize..self.nodes
     }
+    /// Checks the values, and returns the steps per measurement period and the number of periods.
+    fn periods(&self) -> (u64, u64) {
+        self.attacker_nodes();
+        assert!(self.nodes < u32::MAX as usize, "too many nodes");
+        assert!(self.threads > 0, "a run needs at least one thread");
+        (
+            whole(self.measure_every, self.step, "a measurement period is a whole number of steps"),
+            whole(self.duration, self.measure_every, "a run is a whole number of periods"),
+        )
+    }
 }
 
 /// Everything that defines a run.
@@ -659,15 +669,12 @@ fn run_each<
     let (attack, mut application) = (experiment.attack.clone(), experiment.application.clone());
     let mut measure = experiment.measure.clone();
     let (n, seed) = (s.nodes, s.seed);
-    let period = whole(s.measure_every, s.step, "a measurement period is a whole number of steps");
-    let periods = whole(s.duration, s.measure_every, "a run is a whole number of periods");
+    let (period, periods) = s.periods();
     let mut outages = experiment.outages.clone();
     let each = |name| move |i: NodeId| Rng::new(seed, name, &[i as u64]);
     let public_rng = |step| Rng::new(seed, "public", &[step]);
     let mut public = (experiment.public)(s);
     P::update_public(&mut public, 0.0, &mut public_rng(0));
-    assert!(n < u32::MAX as usize, "too many nodes");
-    assert!(s.threads > 0, "a run needs at least one thread");
     let engine = Engine::new(n, s.threads);
     let changes = (0..engine.groups()).map(|_| Mutex::default()).collect();
     let attack = Arc::new(Attackers { shared: AtomicRefCell::new(attack), changes });
