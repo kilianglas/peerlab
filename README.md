@@ -2,7 +2,7 @@
 
 Peerlab simulates peer-to-peer protocols under outages and attacks. A protocol is the code of one node, written in Rust. Peerlab runs thousands of these nodes, delivers their messages, switches nodes off and on, and counts the traffic.
 
-**Status:** early prototype, about 1,000 lines of Rust. The only dependency is rayon, which runs the threads. It is not on crates.io yet, and no real protocol has been tried on it.
+**Status:** early prototype, about 1,000 lines of Rust. It depends on rayon, which runs the threads, and `atomic_refcell`. It is not on crates.io yet, and no real protocol has been tried on it.
 
 Run the [gossip example](examples/gossip/):
 
@@ -73,6 +73,7 @@ When several messages reach a node in the same round, it handles them one after 
 
 - Don’t loop over a `HashMap` or `HashSet` to send messages or draw random numbers. Rust gives them another order in every run. `BTreeMap` and `BTreeSet` always have the same order.
 - Read the state again after an `.await`, because `receive` may have changed it.
+- Take values out of `node.state()` with a `let` before a `for`, `match` or `if let` that uses the state again. In `for x in node.state().list.clone()`, the state stays in use until the loop ends.
 - Don’t start threads or use rayon inside the functions. Peerlab already splits the nodes over the threads, and what several threads do with one node has no fixed order.
 
 ## `Protocol` trait

@@ -2,14 +2,16 @@
 mod engine;
 
 use engine::{own, run_tasks, Engine, Job, Start, Task};
+use atomic_refcell::AtomicRefCell;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut, Range};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 pub type NodeId = usize;
-const MAX_NESTED: usize = 100;
+const MAX_NESTED: u16 = 100;
 
 /// The state of one node, and what it does.
 pub trait Protocol: Sized + Send + Sync + 'static {
@@ -275,6 +277,7 @@ pub struct Network<P: Protocol> {
     public: P::Public,
     nodes: Vec<Slot<P>>,
     online: Vec<bool>,
+    first_attacker: NodeId,
     attack: Arc<dyn AnyAttack<P>>,
     engine: Engine<P::Message>,
     order_seed: u64,
@@ -286,10 +289,10 @@ pub struct Network<P: Protocol> {
 
 /// What belongs to one node. The locks are always free: only one thread runs a node at a time.
 struct Slot<P: Protocol> {
-    state: RwLock<P>,
-    metrics: RwLock<P::Metrics>,
-    rng: RwLock<Rng>,
-    traffic: RwLock<Vec<(Kind, Count)>>,
+    state: AtomicRefCell<P>,
+    metrics: AtomicRefCell<P::Metrics>,
+    rng: AtomicRefCell<Rng>,
+    traffic: AtomicRefCell<Vec<(Kind, Count)>>,
 }
 
 impl<P: Protocol> Network<P> {
@@ -306,13 +309,13 @@ impl<P: Protocol> Network<P> {
         &self.public
     }
     pub fn state(&self, id: NodeId) -> impl Deref<Target = P> + '_ {
-        self.nodes[id].state.try_read().expect("nothing changes the state now")
+        self.nodes[id].state.try_borrow().expect("nothing changes the state now")
     }
     pub fn is_online(&self, id: NodeId) -> bool {
         self.online[id]
     }
     pub fn is_attacker(&self, id: NodeId) -> bool {
-        self.config.attacker_nodes().contains(&id)
+        id >= self.first_attacker
     }
     pub fn honest_online(&self) -> Vec<NodeId> {
         self.config.honest_nodes().filter(|&i| self.online[i]).collect()
@@ -372,7 +375,7 @@ impl<P: Protocol> Network<P> {
     pub fn traffic(&self) -> Traffic {
         let mut traffic = Traffic { online_seconds: self.online_seconds, ..Traffic::default() };
         for node in &self.nodes {
-            for (kind, count) in node.traffic.try_read().expect("no node runs now").iter() {
+            for (kind, count) in node.traffic.try_borrow().expect("no node runs now").iter() {
                 let total = traffic.counts.entry(*kind).or_default();
                 total.messages += count.messages;
                 total.bytes += count.bytes;
@@ -382,7 +385,7 @@ impl<P: Protocol> Network<P> {
     }
     /// What one node sent in this measurement period.
     pub fn traffic_of(&self, id: NodeId) -> Vec<(Kind, Count)> {
-        self.nodes[id].traffic.try_read().expect("no node runs now").clone()
+        self.nodes[id].traffic.try_borrow().expect("no node runs now").clone()
     }
     /// Runs `step`, `start` or `stop` of some nodes at the same time.
     fn run_nodes(&mut self, ids: impl IntoIterator<Item = NodeId>, what: Run) {
@@ -407,14 +410,67 @@ enum Run {
     Stop,
 }
 
+/// A guard that can't be held across an `.await`, because tasks must be `Send`.
+///
+/// ```
+/// # use peerlab::*;
+/// # struct Counter(u64);
+/// # impl Protocol for Counter {
+/// #     type Message = ();
+/// #     type Metrics = ();
+/// #     type Public = ();
+/// #     fn describe(_: &()) -> (&'static str, u64) { ("ping", 1) }
+/// #     async fn receive(_: &Node<'_, Self>, _: NodeId, _: ()) -> Option<()> { None }
+/// async fn step(node: &Node<'_, Self>) {
+///     node.state().0 += 1;
+///     node.request(0, ()).await;
+/// }
+/// # }
+/// ```
+///
+/// Holding the guard doesn't compile:
+/// ```compile_fail
+/// # use peerlab::*;
+/// # struct Counter(u64);
+/// # impl Protocol for Counter {
+/// #     type Message = ();
+/// #     type Metrics = ();
+/// #     type Public = ();
+/// #     fn describe(_: &()) -> (&'static str, u64) { ("ping", 1) }
+/// #     async fn receive(_: &Node<'_, Self>, _: NodeId, _: ()) -> Option<()> { None }
+/// async fn step(node: &Node<'_, Self>) {
+///     let mut state = node.state();
+///     node.request(0, ()).await;
+///     state.0 += 1;
+/// }
+/// # }
+/// ```
+struct NotSend<G>(G, PhantomData<*const ()>);
+impl<G> NotSend<G> {
+    fn new(guard: G) -> Self {
+        NotSend(guard, PhantomData)
+    }
+}
+impl<G: Deref> Deref for NotSend<G> {
+    type Target = G::Target;
+    fn deref(&self) -> &G::Target {
+        &self.0
+    }
+}
+impl<G: DerefMut> DerefMut for NotSend<G> {
+    fn deref_mut(&mut self) -> &mut G::Target {
+        &mut self.0
+    }
+}
+
 /// One node while it runs: all that a protocol can see and do.
 /// It reaches its own state with `state`, and others only with messages.
 pub struct Node<'a, P: Protocol> {
     pub id: NodeId,
     net: &'a Network<P>,
     cause: Cause,
-    nested: usize,
-    task: usize,
+    nested: u16,
+    task: u32,
 }
 
 impl<P: Protocol> Node<'_, P> {
@@ -423,17 +479,17 @@ impl<P: Protocol> Node<'_, P> {
     }
     /// The node's own state. It can't be held during a request, because it may change meanwhile.
     pub fn state(&self) -> impl DerefMut<Target = P> + '_ {
-        self.slot().state.try_write().unwrap_or_else(|_| panic!("the node already uses its state"))
+        NotSend::new(self.slot().state.try_borrow_mut().unwrap_or_else(|_| panic!("the node already uses its state")))
     }
     pub fn public(&self) -> &P::Public {
         &self.net.public
     }
     /// What this node counts for the measurements.
     pub fn metrics(&self) -> impl DerefMut<Target = P::Metrics> + '_ {
-        self.slot().metrics.try_write().unwrap_or_else(|_| panic!("the node already uses its metrics"))
+        NotSend::new(self.slot().metrics.try_borrow_mut().unwrap_or_else(|_| panic!("the node already uses its metrics")))
     }
     pub fn rng(&self) -> impl DerefMut<Target = Rng> + '_ {
-        self.slot().rng.try_write().unwrap_or_else(|_| panic!("the node already uses its random numbers"))
+        NotSend::new(self.slot().rng.try_borrow_mut().unwrap_or_else(|_| panic!("the node already uses its random numbers")))
     }
     pub fn now(&self) -> f64 {
         self.net.now()
@@ -458,10 +514,10 @@ impl<P: Protocol> Node<'_, P> {
     pub fn send(&self, to: NodeId, message: P::Message) {
         self.post(to, message, false);
     }
-    fn post(&self, to: NodeId, message: P::Message, wait: bool) -> Option<u64> {
+    fn post(&self, to: NodeId, message: P::Message, wait: bool) -> Option<u32> {
         self.count(&message);
         assert!(self.nested < MAX_NESTED, "more than {MAX_NESTED} nested requests");
-        self.net.online[to].then(|| self.deliver(to, message, wait))
+        self.net.online[to].then(|| self.ask(to, message, wait))
     }
     fn count(&self, message: &P::Message) {
         let (message, bytes) = P::describe(message);
@@ -486,7 +542,7 @@ pub struct Attacker<'a, P: Protocol, A> {
 impl<P: Protocol, A: Attack<P>> Attacker<'_, P, A> {
     /// The memory of all attackers, as it was when this round began.
     pub fn shared(&self) -> impl Deref<Target = A> + '_ {
-        self.all.shared.try_read().expect("nothing changes the shared memory during a round")
+        NotSend::new(self.all.shared.try_borrow().expect("nothing changes the shared memory during a round"))
     }
     /// Changes the shared memory at the end of the round, in the order of the attackers' numbers.
     pub fn change_shared(&self, change: impl FnOnce(&mut A) + Send + 'static) {
@@ -501,7 +557,7 @@ impl<P: Protocol, A: Attack<P>> Attacker<'_, P, A> {
 type Change<A> = Box<dyn FnOnce(&mut A) + Send>;
 
 struct Attackers<A> {
-    shared: RwLock<A>,
+    shared: AtomicRefCell<A>,
     /// The changes of this round, for each group of nodes in the engine.
     changes: Vec<Mutex<Vec<Change<A>>>>,
 }
@@ -552,7 +608,7 @@ impl<P: Protocol, A: Attack<P>> AnyAttack<P> for Attackers<A> {
         });
     }
     fn end_round(&self) {
-        let mut shared = self.shared.try_write().expect("no attacker runs between rounds");
+        let mut shared = self.shared.try_borrow_mut().expect("no attacker runs between rounds");
         for changes in &self.changes {
             changes.lock().unwrap().drain(..).for_each(|change| change(&mut shared));
         }
@@ -586,21 +642,23 @@ pub fn run<
     let public_rng = |step| Rng::new(seed, "public", &[step]);
     let mut public = (experiment.public)(s);
     P::update_public(&mut public, 0.0, &mut public_rng(0));
+    assert!(n < u32::MAX as usize, "too many nodes");
     assert!(s.threads > 0, "a run needs at least one thread");
     let engine = Engine::new(n, s.threads);
     let changes = (0..engine.groups()).map(|_| Mutex::default()).collect();
-    let attack = Arc::new(Attackers { shared: RwLock::new(attack), changes });
+    let attack = Arc::new(Attackers { shared: AtomicRefCell::new(attack), changes });
     let slot = |i| Slot {
-        state: RwLock::new((experiment.protocol)(s, i, &mut each("new node")(i))),
-        metrics: RwLock::default(),
-        rng: RwLock::new(each("node")(i)),
-        traffic: RwLock::default(),
+        state: AtomicRefCell::new((experiment.protocol)(s, i, &mut each("new node")(i))),
+        metrics: AtomicRefCell::default(),
+        rng: AtomicRefCell::new(each("node")(i)),
+        traffic: AtomicRefCell::default(),
     };
     let mut net = Network {
         config: s.clone(),
         public,
         nodes: (0..n).map(slot).collect(),
         online: vec![true; n],
+        first_attacker: s.attacker_nodes().start,
         attack: attack.clone(),
         engine,
         order_seed: Rng::new(seed, "order", &[]).next(),
@@ -644,12 +702,12 @@ pub fn run<
         application.use_network(&mut net);
         if (step + 1) % period == 0 {
             let mut metrics: Vec<_> =
-                net.nodes.iter_mut().map(|n| std::mem::take(n.metrics.get_mut().unwrap())).collect();
-            let shared = attack.shared.read().unwrap();
+                net.nodes.iter_mut().map(|n| std::mem::take(n.metrics.get_mut())).collect();
+            let shared = attack.shared.borrow();
             let result = measure.measure(&net, &mut metrics, &shared, &application);
             for (node, metrics) in net.nodes.iter_mut().zip(metrics) {
-                *node.metrics.get_mut().unwrap() = metrics;
-                node.traffic.get_mut().unwrap().clear();
+                *node.metrics.get_mut() = metrics;
+                node.traffic.get_mut().clear();
             }
             let conditions = std::mem::take(&mut net.conditions);
             measurements.push(Measurement { end: (step + 1) as f64 * s.step, conditions, result });

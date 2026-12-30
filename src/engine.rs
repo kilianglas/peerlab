@@ -4,18 +4,21 @@
 //! next round, ordered by sender. So nodes of one round never see each other, and any thread can
 //! take any node.
 use crate::{mix, Cause, Network, Node, NodeId, Protocol, Run};
+use atomic_refcell::{AtomicRefCell, AtomicRefMut};
 use rayon::prelude::*;
 use rayon::{current_thread_index, ThreadPool, ThreadPoolBuilder};
 use std::collections::BTreeMap;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
-use std::sync::{Mutex, OnceLock, RwLock, RwLockWriteGuard};
+use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 /// Nodes are split into this many groups. Threads take one group at a time.
 const GROUPS: usize = 256;
 /// Rounds with fewer events run on one thread, because waking the others takes longer.
 const FEW_EVENTS: usize = 512;
+/// Tasks share memory blocks of this many places, because single allocations slow down many threads.
+const BLOCK: usize = 32;
 
 pub(crate) type Task<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
@@ -23,9 +26,9 @@ pub(crate) type Task<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 #[derive(Clone, Copy)]
 pub(crate) struct Sender {
     pub node: NodeId,
-    task: usize,
+    task: u32,
     /// `None` if the sender doesn't wait.
-    request: Option<u64>,
+    request: Option<u32>,
 }
 
 /// What a new task does.
@@ -42,16 +45,24 @@ pub(crate) enum Start {
     Call(usize),
 }
 
+/// Small, because events are sorted and moved often. What a field means depends on `what`.
 pub(crate) struct Event<M> {
-    to: NodeId,
-    order: (u64, u64),
+    order: u64,
+    to: u32,
+    from: u32,
+    /// Orders what one sender sends to one receiver. It is also the number of a request.
+    counter: u32,
+    /// The task that waits for the answer, on the sender's side for `Request`.
+    task: u32,
+    nested: u16,
+    cause: Cause,
     what: What<M>,
 }
 
 enum What<M> {
     Start(Start),
-    Request { from: Sender, message: M, cause: Cause, nested: usize },
-    Answer { task: usize, request: u64, message: Option<M> },
+    Request { wait: bool, message: M },
+    Answer { request: u32, message: Option<M> },
 }
 
 /// How the tasks of a group reach the engine while they run.
@@ -59,20 +70,21 @@ enum What<M> {
 #[repr(align(128))]
 pub(crate) struct Port<M> {
     sent: Vec<Event<M>>,
-    answer: Option<(u64, Option<M>)>,
-    counter: u64,
+    answer: Option<(u32, Option<M>)>,
+    counter: u32,
     round: u64,
 }
 
 /// What one thread sent, for each group.
-type Outbox<M> = Vec<RwLock<Vec<Event<M>>>>;
+type Outbox<M> = Vec<AtomicRefCell<Vec<Event<M>>>>;
 
 /// The parts of the engine that stay for the whole run. All locks are always free: a thread only
 /// uses what belongs to itself or to the group that it runs.
 pub(crate) struct Engine<M> {
-    ports: Vec<RwLock<Port<M>>>,
+    ports: Vec<AtomicRefCell<Port<M>>>,
     /// The events of this round and of the next one, for each thread that sent them.
     outboxes: [Vec<Outbox<M>>; 2],
+    group_size: usize,
     threads: usize,
     /// Starts with the first round that needs it.
     pool: OnceLock<ThreadPool>,
@@ -82,12 +94,13 @@ impl<M> Engine<M> {
         let groups = nodes.div_ceil(group_size(nodes));
         let threads = threads.min(groups).max(1);
         let outboxes = || {
-            (0..threads).map(|_| (0..groups).map(|_| RwLock::default()).collect()).collect()
+            (0..threads).map(|_| (0..groups).map(|_| AtomicRefCell::default()).collect()).collect()
         };
-        let port = || RwLock::new(Port { sent: vec![], answer: None, counter: 0, round: 0 });
+        let port = || AtomicRefCell::new(Port { sent: vec![], answer: None, counter: 0, round: 0 });
         Engine {
             ports: (0..groups).map(|_| port()).collect(),
             outboxes: [outboxes(), outboxes()],
+            group_size: group_size(nodes),
             threads,
             pool: OnceLock::new(),
         }
@@ -105,8 +118,8 @@ impl<M> Engine<M> {
     }
 }
 /// Locks something that no other thread uses now.
-pub(crate) fn own<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.try_write().expect("only one thread at a time uses this")
+pub(crate) fn own<T>(lock: &AtomicRefCell<T>) -> AtomicRefMut<'_, T> {
+    lock.borrow_mut()
 }
 fn group_size(nodes: usize) -> usize {
     nodes.div_ceil(GROUPS).max(1)
@@ -114,29 +127,35 @@ fn group_size(nodes: usize) -> usize {
 
 impl<P: Protocol> Node<'_, P> {
     pub(crate) fn group(&self) -> usize {
-        self.id / group_size(self.net.nodes())
+        self.id / self.net.engine.group_size
     }
-    fn port(&self) -> RwLockWriteGuard<'_, Port<P::Message>> {
+    fn port(&self) -> AtomicRefMut<'_, Port<P::Message>> {
         own(&self.net.engine.ports[self.group()])
     }
-    /// A place in the order of what arrives at `to`. The order of the senders is random, and another
-    /// one for every receiver and round, so no node is favored.
-    fn next_order(&self, to: NodeId) -> (u64, u64) {
+    /// Sends something and returns its number. The order of the senders is random, and another one
+    /// for every receiver and round, so no node is favored.
+    fn deliver(&self, to: NodeId, task: u32, what: What<P::Message>) -> u32 {
         let mut port = self.port();
-        port.counter += 1;
+        port.counter = port.counter.wrapping_add(1);
         let receiver = mix(mix(self.net.order_seed ^ port.round) ^ to as u64);
-        (mix(receiver ^ self.id as u64), port.counter)
+        let event = Event {
+            order: mix(receiver ^ self.id as u64),
+            to: to as u32,
+            from: self.id as u32,
+            counter: port.counter,
+            task,
+            nested: self.nested + 1,
+            cause: self.cause,
+            what,
+        };
+        port.sent.push(event);
+        port.counter
     }
-    /// Returns the number of the request.
-    pub(crate) fn deliver(&self, to: NodeId, message: P::Message, wait: bool) -> u64 {
-        let order = self.next_order(to);
-        let from = Sender { node: self.id, task: self.task, request: wait.then_some(order.1) };
-        let what = What::Request { from, message, cause: self.cause, nested: self.nested + 1 };
-        self.port().sent.push(Event { to, order, what });
-        order.1
+    pub(crate) fn ask(&self, to: NodeId, message: P::Message, wait: bool) -> u32 {
+        self.deliver(to, self.task, What::Request { wait, message })
     }
     /// Waits for the answer to one request.
-    pub(crate) async fn answer_to(&self, request: u64) -> Option<P::Message> {
+    pub(crate) async fn answer_to(&self, request: u32) -> Option<P::Message> {
         poll_fn(|_| match self.port().answer.take_if(|(number, _)| *number == request) {
             Some((_, answer)) => Poll::Ready(answer),
             None => Poll::Pending,
@@ -144,7 +163,7 @@ impl<P: Protocol> Node<'_, P> {
         .await
     }
     /// Waits for the answers to these requests. The answer to `None` is `None`.
-    pub(crate) async fn answers(&self, sent: Vec<Option<u64>>) -> Vec<Option<P::Message>> {
+    pub(crate) async fn answers(&self, sent: Vec<Option<u32>>) -> Vec<Option<P::Message>> {
         let mut answers: Vec<_> = sent.iter().map(|_| None).collect();
         let numbers = sent.iter().enumerate();
         let mut waiting: BTreeMap<_, _> = numbers.filter_map(|(i, sent)| Some(((*sent)?, i))).collect();
@@ -162,18 +181,17 @@ impl<P: Protocol> Node<'_, P> {
         if let Some(message) = &message {
             self.count(message);
         }
-        let order = self.next_order(to.node);
-        let what = What::Answer { task: to.task, request, message };
-        self.port().sent.push(Event { to: to.node, order, what });
+        self.deliver(to.node, to.task, What::Answer { request, message });
     }
 }
 
 /// The unfinished tasks of a group.
-/// The memory of a finished task is used again, because allocations slow down many threads.
+/// The place of a finished task is used again.
 #[repr(align(128))]
 struct Tasks<F> {
-    tasks: Vec<Pin<Box<Option<F>>>>,
-    free: Vec<usize>,
+    /// Blocks of `BLOCK` places. They never move, because tasks must stay where they are.
+    blocks: Vec<Box<[Option<F>]>>,
+    free: Vec<u32>,
 }
 
 struct Phase<'a, 'b, P: Protocol, F, S> {
@@ -195,7 +213,7 @@ pub(crate) fn run_tasks<'a, P, F, S>(
     F: Future<Output = ()> + Send,
     S: Fn(Node<'a, P>, Job<'a, P::Message>) -> F + Sync,
 {
-    let empty = |_| Mutex::new(Tasks { tasks: vec![], free: vec![] });
+    let empty = |_| Mutex::new(Tasks { blocks: vec![], free: vec![] });
     let phase = Phase {
         net,
         call,
@@ -203,9 +221,18 @@ pub(crate) fn run_tasks<'a, P, F, S>(
         groups: (0..net.engine.groups()).map(empty).collect(),
     };
     let mut events = starts.len();
-    let size = group_size(net.nodes());
+    let size = net.engine.group_size;
     for (i, (to, start)) in starts.into_iter().enumerate() {
-        let event = Event { to, order: (0, i as u64), what: What::Start(start) };
+        let event = Event {
+            order: 0,
+            to: to as u32,
+            from: 0,
+            counter: i as u32,
+            task: 0,
+            nested: 0,
+            cause: Cause::Upkeep,
+            what: What::Start(start),
+        };
         own(&net.engine.outboxes[0][0][to / size]).push(event);
     }
     let mut round = 0;
@@ -224,7 +251,7 @@ pub(crate) fn run_tasks<'a, P, F, S>(
         net.attack.end_round();
         round += 1;
     }
-    let unfinished = |group: &Mutex<Tasks<F>>| group.lock().unwrap().tasks.iter().any(|task| task.is_some());
+    let unfinished = |group: &Mutex<Tasks<F>>| group.lock().unwrap().blocks.iter().flatten().any(Option::is_some);
     assert!(!phase.groups.iter().any(unfinished), "a node waits for something that is no request");
 }
 
@@ -249,12 +276,14 @@ where
         if events.is_empty() {
             return 0;
         }
-        events.sort_unstable_by_key(|event| (event.to, event.order));
+        events.sort_unstable_by_key(|event| (event.to, event.order, event.counter));
         let mut tasks = self.groups[group].lock().unwrap();
         let port = &self.net.engine.ports[group];
         own(port).round = round as u64;
-        for Event { to, what, .. } in events.drain(..) {
+        for Event { to, from, counter, task, nested, cause, what, .. } in events.drain(..) {
+            let to = to as NodeId;
             let node = |cause, nested, task| Node { id: to, net: self.net, cause, nested, task };
+            let is_answer = matches!(what, What::Answer { .. });
             let i = match what {
                 What::Start(Start::Run(run)) => {
                     let attacker = self.net.is_attacker(to);
@@ -265,41 +294,51 @@ where
                     let action = (self.call)(call, node(Cause::Application, 0, i));
                     (self.task)(node(Cause::Application, 0, i), Job::Call(action))
                 }),
-                What::Request { from, message, cause, nested } => {
+                What::Request { wait, message } => {
+                    let from = Sender { node: from as NodeId, task, request: wait.then_some(counter) };
                     tasks.add(|i| (self.task)(node(cause, nested, i), Job::Receive(from, message)))
                 }
-                What::Answer { task, request, message } => {
+                What::Answer { request, message } => {
                     own(port).answer = Some((request, message));
                     task
                 }
             };
             // A task can finish without waiting for all answers. A late answer then finds no task or
             // a new one, which ignores it, because the request has another number.
-            let slot = &mut tasks.tasks[i];
+            let mut slot = tasks.place(i);
             let context = &mut Context::from_waker(Waker::noop());
             if slot.as_mut().as_pin_mut().is_some_and(|task| task.poll(context).is_ready()) {
                 slot.set(None);
                 tasks.free.push(i);
             }
-            own(port).answer = None;
+            if is_answer {
+                own(port).answer = None;
+            }
         }
-        let size = group_size(self.net.nodes());
+        let size = self.net.engine.group_size;
         let mut port = own(port);
         let sent = port.sent.len();
         for event in port.sent.drain(..) {
-            own(&next[thread][event.to / size]).push(event);
+            own(&next[thread][event.to as usize / size]).push(event);
         }
         sent
     }
 }
 
 impl<F> Tasks<F> {
-    fn add(&mut self, task: impl FnOnce(usize) -> F) -> usize {
-        let i = self.free.pop().unwrap_or_else(|| {
-            self.tasks.push(Box::pin(None));
-            self.tasks.len() - 1
-        });
-        self.tasks[i].set(Some(task(i)));
+    fn place(&mut self, i: u32) -> Pin<&mut Option<F>> {
+        let place = &mut self.blocks[i as usize / BLOCK][i as usize % BLOCK];
+        // SAFETY: a block is never moved or resized, and only this function gives access to a task.
+        unsafe { Pin::new_unchecked(place) }
+    }
+    fn add(&mut self, task: impl FnOnce(u32) -> F) -> u32 {
+        if self.free.is_empty() {
+            let start = (self.blocks.len() * BLOCK) as u32;
+            self.blocks.push((0..BLOCK).map(|_| None).collect());
+            self.free.extend((start..start + BLOCK as u32).rev());
+        }
+        let i = self.free.pop().expect("a new block has free places");
+        self.place(i).set(Some(task(i)));
         i
     }
 }

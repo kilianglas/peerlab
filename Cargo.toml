@@ -8,4 +8,5 @@ repository = "https://github.com/kilianglas/peerlab"
 publish = false
 
 [dependencies]
+atomic_refcell = "0.1.14"
 rayon = "1.12.0"
