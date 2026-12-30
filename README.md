@@ -2,12 +2,18 @@
 
 Peerlab simulates peer-to-peer protocols under outages and attacks. A protocol is the code of one node, written in Rust. Peerlab runs thousands of these nodes, delivers their messages, switches nodes off and on, and counts the traffic.
 
-**Status:** early prototype, about 1,000 lines of Rust. It depends on rayon, which runs the threads, `atomic_refcell`, `serde` and `serde_json`. It is not on crates.io yet, and no real protocol has been tried on it.
+**Status:** early prototype, about 1,000 lines of Rust. It depends on rayon, which runs the threads, `atomic_refcell`, `serde` and `serde_json`. It is not on crates.io yet. Of real protocols, only the lookups of Kademlia have been tried, with fixed routing tables.
 
 Run the [gossip example](examples/gossip/):
 
 ```sh
 cargo run --release --example gossip
+```
+
+The [Kademlia example](examples/kademlia/) looks up keys while a share of the nodes attacks. Attackers answer only with other attackers, and the routing tables never change. The number of nodes and the shares of attackers can be set:
+
+```sh
+cargo run --release --example kademlia -- 1000 0 0.1 0.3
 ```
 
 ## Overview
