@@ -2,7 +2,7 @@
 
 Peerlab simulates peer-to-peer protocols under outages and attacks. A protocol is the code of one node, written in Rust. Peerlab runs thousands of these nodes, delivers their messages, switches nodes off and on, and counts the traffic.
 
-**Status:** early prototype, about 1,000 lines of Rust. It depends on rayon, which runs the threads, and `atomic_refcell`. It is not on crates.io yet, and no real protocol has been tried on it.
+**Status:** early prototype, about 1,000 lines of Rust. It depends on rayon, which runs the threads, `atomic_refcell`, `serde` and `serde_json`. It is not on crates.io yet, and no real protocol has been tried on it.
 
 Run the [gossip example](examples/gossip/):
 
@@ -69,7 +69,7 @@ When several messages reach a node in the same round, it handles them one after 
 
 **Threads:** nodes in the same round can’t affect each other, so `threads` in the config can split them over several CPU cores. The result is the same for every number of threads. More threads only help in large networks: with 100,000 nodes, 8 threads were about 5 times as fast as one on a 14-core laptop, but with 1,000 nodes only about 2 times. `cargo run --release --example speed` measures this.
 
-**Three rules for protocols and attacks:**
+**Four rules for protocols and attacks:**
 
 - Don’t loop over a `HashMap` or `HashSet` to send messages or draw random numbers. Rust gives them another order in every run. `BTreeMap` and `BTreeSet` always have the same order.
 - Read the state again after an `.await`, because `receive` may have changed it.
@@ -259,6 +259,41 @@ A run returns one `Measurement` per measurement period. It has three fields:
 | `m.result` | what `measure` returned |
 | `m.end` | the end of the measurement period, in seconds |
 | `m.conditions` | a number to check that two runs had the same conditions, see below |
+
+### Save the measurements
+
+`run_to` does the same as `run`, and also saves the measurements in a folder:
+
+```rust
+#[derive(Serialize)]
+struct Settings { fanout: usize, offline: f64, attack: &'static str }
+
+let settings = Settings { fanout: 5, offline: 0.2, attack: "drop items" };
+let measurements = run_to(&experiment, "results/gossip", &settings)?;
+```
+
+`settings` holds all values that the general config doesn’t have, such as those of the protocol, the outages and the attack. The result of `measure` must implement `Serialize` from `serde`.
+
+Each run gets one file, such as `seed-1-9f2c41d07be3a856.jsonl`. The second part of the name is a hash of config and settings. The file has one line of JSON per measurement period:
+
+| Field | What it holds |
+| --- | --- |
+| `peerlab`, `commit` | the version of Peerlab, and the git commit of the experiment. `-dirty` marks changes that are not committed. |
+| `config`, `settings` | the values of the run, without `threads` |
+| `end`, `conditions`, `result` | the fields of the `Measurement` |
+| `traffic` | the messages and bytes by type, cause and sender, and the online seconds of all honest nodes together |
+
+- **Unfinished runs:** the name ends in `.partial` until the run is complete. Starting the run again replaces such a file.
+- **Finished runs:** `run_to` never replaces a finished file. It returns an error of the kind `AlreadyExists` before the run starts, so a script can skip runs that it already has. After a change to the code, use a new folder.
+- **Missing values:** JSON has no `NaN` or infinity, so they are saved as `null`.
+
+DuckDB can read all files of a folder at once, also when some have more fields than others:
+
+```sql
+SELECT settings.fanout, "end", avg(result.reached)
+FROM read_json_auto('results/gossip/*.jsonl', union_by_name = true)
+GROUP BY ALL ORDER BY ALL;
+```
 
 ### Compare protocols
 

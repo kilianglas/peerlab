@@ -1,10 +1,15 @@
 //! Simulates a peer-to-peer protocol from the code of one node.
 mod engine;
+mod save;
+
+pub use save::run_to;
 
 use engine::{own, run_tasks, Engine, Job, Start, Task};
 use atomic_refcell::AtomicRefCell;
 use rayon::prelude::*;
+use serde::Serialize;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut, Range};
@@ -149,7 +154,7 @@ impl<P: Protocol> Outages<P> for RandomOutages {
 }
 
 /// The general values of an experiment. Times are in seconds.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Config {
     pub seed: u64,
     pub nodes: usize,
@@ -159,6 +164,7 @@ pub struct Config {
     pub measure_every: f64,
     pub duration: f64,
     /// How many threads one run uses. The result is the same for every number.
+    #[serde(skip)]
     pub threads: usize,
 }
 impl Config {
@@ -189,29 +195,31 @@ pub struct Experiment<B, N, O, A, U, M> {
 }
 
 /// Why a message was sent. Messages sent while answering count for the same cause.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Cause {
     Upkeep,
     Application,
     Attack,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize)]
 pub struct Kind {
     pub message: &'static str,
     pub cause: Cause,
     pub from_attacker: bool,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Debug, Serialize)]
 pub struct Count {
     pub messages: u64,
     pub bytes: u64,
 }
 
 /// What the whole network sent in one measurement period.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Traffic {
+    #[serde(serialize_with = "save::counts")]
     pub counts: BTreeMap<Kind, Count>,
     online_seconds: f64,
 }
@@ -631,6 +639,22 @@ pub fn run<
 >(
     experiment: &Experiment<impl Fn(&Config) -> P::Public, impl Fn(&Config, NodeId, &mut Rng) -> P, O, A, U, M>,
 ) -> Vec<Measurement<M::Result>> {
+    let Ok(measurements) = run_each(experiment, |_, _| Ok::<_, Infallible>(()));
+    measurements
+}
+
+/// Runs one simulation and calls `save` for every measurement as soon as it is there.
+fn run_each<
+    P: Protocol,
+    O: Outages<P>,
+    A: Attack<P>,
+    U: Application<P>,
+    M: Measure<P, A, U>,
+    E,
+>(
+    experiment: &Experiment<impl Fn(&Config) -> P::Public, impl Fn(&Config, NodeId, &mut Rng) -> P, O, A, U, M>,
+    mut save: impl FnMut(&Network<P>, &Measurement<M::Result>) -> Result<(), E>,
+) -> Result<Vec<Measurement<M::Result>>, E> {
     let s = &experiment.config;
     let (attack, mut application) = (experiment.attack.clone(), experiment.application.clone());
     let mut measure = experiment.measure.clone();
@@ -705,16 +729,18 @@ pub fn run<
                 net.nodes.iter_mut().map(|n| std::mem::take(n.metrics.get_mut())).collect();
             let shared = attack.shared.borrow();
             let result = measure.measure(&net, &mut metrics, &shared, &application);
+            let measurement = Measurement { end: (step + 1) as f64 * s.step, conditions: net.conditions, result };
+            save(&net, &measurement)?;
+            measurements.push(measurement);
             for (node, metrics) in net.nodes.iter_mut().zip(metrics) {
                 *node.metrics.get_mut() = metrics;
                 node.traffic.get_mut().clear();
             }
-            let conditions = std::mem::take(&mut net.conditions);
-            measurements.push(Measurement { end: (step + 1) as f64 * s.step, conditions, result });
+            net.conditions = 0;
             net.online_seconds = 0.0;
         }
     }
-    measurements
+    Ok(measurements)
 }
 
 /// Runs `run` for every item, as many at a time as rayon has threads (one per CPU core), and returns the results in order.
