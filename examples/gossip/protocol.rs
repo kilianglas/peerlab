@@ -60,7 +60,8 @@ impl Protocol for Gossip {
     async fn step(node: &Node<'_, Self>) {
         let now = node.now();
         let peers = Gossip::choose_peers(node);
-        for (item, received) in std::mem::take(&mut node.state().to_forward) {
+        let items = std::mem::take(&mut node.state().to_forward);
+        for (item, received) in items {
             if received == now {                         // arrived in this step: wait for the next
                 node.state().to_forward.push((item, received));
                 continue;
